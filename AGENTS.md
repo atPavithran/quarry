@@ -16,7 +16,7 @@ pre-commit install
 3. Commit in small steps: `feat(search): find issues by language`.
 4. Run `scripts/verify.sh`.
 5. Push and open a PR that closes the issue.
-6. When CI is green and the PR is reviewed, the owner runs `scripts/merge.sh <pr>`.
+6. When CI is green and the PR is reviewed, the owner merges it on GitHub (squash).
 
 Commit types: `feat fix docs style refactor perf test build ci chore revert release`. The scope is optional.
 
