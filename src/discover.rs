@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::github;
 use crate::rank::{self, Candidate};
 use crate::search::{self, Search};
-use crate::store::{FOR_YOU, Feed, Store};
+use crate::store::{Feed, Store};
 
 /// How many projects are read at the same time.
 const WORKERS: usize = 8;
@@ -56,12 +56,18 @@ struct Pool {
     projects: Vec<String>,
 }
 
-/// Builds the "For you" list and saves it. Returns how many projects failed.
+/// A finished refresh, and how many projects could not be read.
+pub struct Refreshed {
+    pub feed: Feed,
+    pub failed: usize,
+}
+
+/// Builds the "For you" list. The caller saves it.
 pub fn refresh(
     store: &Store,
     config: &Config,
     progress: &(dyn Fn(usize, usize) + Sync),
-) -> Result<usize> {
+) -> Result<Refreshed> {
     let mut projects = project_pool(store, config)?;
     for pin in &config.pins {
         if !contains(&projects, pin) {
@@ -72,8 +78,7 @@ pub fn refresh(
     // Projects without a language are usually lists of links.
     found.candidates.retain(|candidate| candidate.project.language.is_some());
     let candidates = rank::pick(found.candidates, ISSUES_PER_LANE, ISSUES_PER_PROJECT);
-    store.save_feed(FOR_YOU, &Feed { fetched_at: Utc::now(), candidates })?;
-    Ok(found.failed)
+    Ok(Refreshed { feed: Feed { fetched_at: Utc::now(), candidates }, failed: found.failed })
 }
 
 fn project_pool(store: &Store, config: &Config) -> Result<Vec<String>> {

@@ -106,6 +106,13 @@ fn blocked_projects_are_never_shown() {
 }
 
 #[test]
+fn the_app_needs_a_terminal() {
+    let output = Sandbox::new("no-terminal").run(&[]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("quarry list"), "{}", stderr(&output));
+}
+
+#[test]
 fn a_missing_login_is_explained() {
     let script = "cat > /dev/null; echo 'please run: gh auth login' >&2; exit 4";
     let output = Sandbox::new("login").with_program("gh", script).run(&["repo", "acme/tool"]);

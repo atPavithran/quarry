@@ -1,5 +1,6 @@
 //! Everything quarry remembers between runs, in one SQLite file.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::config::Config;
 use crate::rank::Candidate;
 
 const TABLES: &str = "
@@ -19,6 +21,16 @@ CREATE TABLE IF NOT EXISTS feeds (
     name TEXT PRIMARY KEY,
     fetched_at TEXT NOT NULL,
     candidates TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skipped (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    PRIMARY KEY (repo, number)
+);
+CREATE TABLE IF NOT EXISTS marks (
+    repo TEXT NOT NULL COLLATE NOCASE,
+    mark TEXT NOT NULL,
+    PRIMARY KEY (repo, mark)
 );
 ";
 
@@ -34,6 +46,22 @@ pub struct Store {
 pub struct Feed {
     pub fetched_at: DateTime<Utc>,
     pub candidates: Vec<Candidate>,
+}
+
+/// A lasting choice about a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Pin,
+    Block,
+}
+
+impl Mark {
+    fn name(self) -> &'static str {
+        match self {
+            Mark::Pin => "pin",
+            Mark::Block => "block",
+        }
+    }
 }
 
 impl Store {
@@ -77,12 +105,15 @@ impl Store {
     pub fn save_feed(&self, name: &str, feed: &Feed) -> Result<()> {
         let candidates = serde_json::to_string(&feed.candidates)?;
         self.database.execute(
-            "INSERT OR REPLACE INTO feeds (name, fetched_at, candidates) VALUES (?1, ?2, ?3)",
+            "INSERT INTO feeds (name, fetched_at, candidates) VALUES (?1, ?2, ?3)
+             ON CONFLICT (name) DO UPDATE SET fetched_at = ?2, candidates = ?3",
             params![name, feed.fetched_at.to_rfc3339(), candidates],
         )?;
         Ok(())
     }
 
+    /// A saved list, without skipped issues and blocked projects.
+    ///
     /// `None` when it was never saved, or was saved by a version of quarry
     /// that stored it differently. Either way it can simply be fetched again.
     pub fn feed(&self, name: &str) -> Result<Option<Feed>> {
@@ -92,12 +123,75 @@ impl Store {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()?;
-        Ok(row.and_then(|(fetched_at, candidates)| {
+        let feed = row.and_then(|(fetched_at, candidates)| {
             Some(Feed {
                 fetched_at: fetched_at.parse().ok()?,
                 candidates: serde_json::from_str(&candidates).ok()?,
             })
-        }))
+        });
+        let Some(mut feed) = feed else {
+            return Ok(None);
+        };
+        let skipped = self.skipped()?;
+        let blocked = self.marked(Mark::Block)?;
+        feed.candidates.retain(|candidate| {
+            let issue = &candidate.issue;
+            !skipped.contains(&(issue.repo.clone(), issue.number))
+                && !blocked.iter().any(|repo| repo.eq_ignore_ascii_case(&issue.repo))
+        });
+        Ok(Some(feed))
+    }
+
+    pub fn remove_feed(&self, name: &str) -> Result<()> {
+        self.database.execute("DELETE FROM feeds WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
+    /// Saved searches, oldest first.
+    pub fn searches(&self) -> Result<Vec<String>> {
+        let mut query =
+            self.database.prepare("SELECT name FROM feeds WHERE name != ?1 ORDER BY rowid")?;
+        let names = query.query_map([FOR_YOU], |row| row.get(0))?;
+        Ok(names.collect::<Result<_, _>>()?)
+    }
+
+    pub fn skip(&self, repo: &str, number: u32) -> Result<()> {
+        self.database
+            .execute("INSERT OR IGNORE INTO skipped VALUES (?1, ?2)", params![repo, number])?;
+        Ok(())
+    }
+
+    fn skipped(&self) -> Result<HashSet<(String, u32)>> {
+        let mut query = self.database.prepare("SELECT repo, number FROM skipped")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn mark(&self, repo: &str, mark: Mark) -> Result<()> {
+        self.database
+            .execute("INSERT OR IGNORE INTO marks VALUES (?1, ?2)", [repo, mark.name()])?;
+        Ok(())
+    }
+
+    pub fn unmark(&self, repo: &str, mark: Mark) -> Result<()> {
+        self.database
+            .execute("DELETE FROM marks WHERE repo = ?1 AND mark = ?2", [repo, mark.name()])?;
+        Ok(())
+    }
+
+    pub fn marked(&self, mark: Mark) -> Result<Vec<String>> {
+        let mut query =
+            self.database.prepare("SELECT repo FROM marks WHERE mark = ?1 ORDER BY repo")?;
+        let names = query.query_map([mark.name()], |row| row.get(0))?;
+        Ok(names.collect::<Result<_, _>>()?)
+    }
+
+    /// The settings file plus the pins and blocks made in the app.
+    pub fn with_marks(&self, config: &Config) -> Result<Config> {
+        let mut config = config.clone();
+        config.pins.extend(self.marked(Mark::Pin)?);
+        config.blocks.extend(self.marked(Mark::Block)?);
+        Ok(config)
     }
 }
 
@@ -125,6 +219,34 @@ mod tests {
             .execute("INSERT INTO feeds VALUES ('for-you', '2026-12-30T00:00:00Z', '[{}]')", [])
             .unwrap();
         assert_eq!(store.feed(FOR_YOU).unwrap(), None);
+    }
+
+    #[test]
+    fn skipped_issues_and_blocked_projects_stay_hidden() {
+        let store = Store::in_memory();
+        let candidates = [("a/b", 1), ("a/b", 2), ("c/d", 1)]
+            .into_iter()
+            .filter_map(|(repo, number)| Candidate::new(issue(repo, number), project(repo), now()))
+            .collect();
+        store.save_feed("rust", &Feed { fetched_at: now(), candidates }).unwrap();
+
+        store.skip("a/b", 2).unwrap();
+        store.mark("C/D", Mark::Block).unwrap();
+        let left = store.feed("rust").unwrap().unwrap().candidates;
+        assert_eq!(left.iter().map(|c| c.issue.key()).collect::<Vec<_>>(), ["a/b#1"]);
+
+        store.unmark("c/d", Mark::Block).unwrap();
+        assert_eq!(store.feed("rust").unwrap().unwrap().candidates.len(), 2);
+    }
+
+    #[test]
+    fn searches_keep_their_order_when_updated() {
+        let store = Store::in_memory();
+        let feed = Feed { fetched_at: now(), candidates: vec![] };
+        for name in [FOR_YOU, "rust", "react", "rust"] {
+            store.save_feed(name, &feed).unwrap();
+        }
+        assert_eq!(store.searches().unwrap(), ["rust", "react"]);
     }
 
     #[test]

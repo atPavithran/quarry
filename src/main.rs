@@ -8,24 +8,27 @@ mod output;
 mod rank;
 mod search;
 mod store;
+mod tui;
 
 use std::io::IsTerminal;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 use config::Config;
 use rank::Candidate;
 use search::Search;
-use store::{FOR_YOU, Store};
+use store::{FOR_YOU, Mark, Store};
 
 /// Find open source issues worth working on.
+///
+/// Run it without a command to open the full-screen app.
 #[derive(Parser)]
-#[command(version, arg_required_else_help = true)]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
-    command: Task,
+    command: Option<Task>,
 }
 
 #[derive(Subcommand)]
@@ -42,6 +45,11 @@ enum Task {
         #[arg(required = true)]
         words: Vec<String>,
     },
+    /// Show a blocked project again
+    Unblock {
+        /// Such as acme/tool
+        name: String,
+    },
     /// List one project's unclaimed issues, best first
     Repo {
         /// Such as astral-sh/uv
@@ -50,10 +58,17 @@ enum Task {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let Some(task) = Cli::parse().command else {
+        if !std::io::stdout().is_terminal() {
+            bail!("the app needs a terminal; try `quarry list` or `quarry --help`");
+        }
+        return tui::run(config::data_folder()?, Config::load()?);
+    };
+    match task {
         Task::List => list(),
         Task::Refresh => refresh(),
         Task::Find { words } => find(&words.join(" ")),
+        Task::Unblock { name } => Store::open(&config::data_folder()?)?.unmark(&name, Mark::Block),
         Task::Repo { name } => list_project(&name),
     }
 }
@@ -68,15 +83,18 @@ fn list() -> Result<()> {
 
 fn refresh() -> Result<()> {
     let store = Store::open(&config::data_folder()?)?;
-    let failed = discover::refresh(&store, &Config::load()?, &show_progress)?;
-    finish_progress(failed);
+    let config = store.with_marks(&Config::load()?)?;
+    let refreshed = discover::refresh(&store, &config, &show_progress)?;
+    store.save_feed(FOR_YOU, &refreshed.feed)?;
+    finish_progress(refreshed.failed);
     println!("Done. See the list with `quarry list`.");
     Ok(())
 }
 
 fn find(words: &str) -> Result<()> {
     let search = Search::parse(words)?;
-    let found = discover::find(&search, &Config::load()?, &show_progress)?;
+    let config = Store::open(&config::data_folder()?)?.with_marks(&Config::load()?)?;
+    let found = discover::find(&search, &config, &show_progress)?;
     finish_progress(found.failed);
     print!("{}", output::candidates(&found.candidates));
     Ok(())
