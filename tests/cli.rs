@@ -28,6 +28,7 @@ impl Sandbox {
         Command::new(env!("CARGO_BIN_EXE_quarry"))
             .args(arguments)
             .env("PATH", format!("{}:/usr/bin:/bin", self.0.display()))
+            .env("QUARRY_HOME", self.0.join("home"))
             .output()
             .unwrap()
     }
@@ -82,6 +83,26 @@ fn finds_issues_by_language() {
 
     let text = stdout(&sandbox.run(&["find", "go", "size:large"]));
     assert!(text.contains("No unclaimed issues found"), "{text}");
+}
+
+#[test]
+fn refresh_saves_a_list_for_later() {
+    let sandbox = Sandbox::new("refresh").with_program("gh", &fake_github());
+
+    assert!(stdout(&sandbox.run(&["list"])).contains("Nothing saved yet"));
+    let refresh = sandbox.run(&["refresh"]);
+    assert!(refresh.status.success(), "{}", stderr(&refresh));
+    assert!(stdout(&sandbox.run(&["list"])).contains("acme/tool#1"));
+}
+
+#[test]
+fn blocked_projects_are_never_shown() {
+    let sandbox = Sandbox::new("blocks").with_program("gh", &fake_github());
+    fs::create_dir_all(sandbox.0.join("home")).unwrap();
+    fs::write(sandbox.0.join("home/config.toml"), "blocks = [\"Acme/Tool\"]").unwrap();
+
+    let output = sandbox.run(&["find", "go"]);
+    assert!(stdout(&output).contains("No unclaimed issues found"), "{}", stdout(&output));
 }
 
 #[test]
