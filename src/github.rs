@@ -29,19 +29,28 @@ const ISSUES_QUERY: &str = "
 query($owner: String!, $name: String!, $labels: [String!]) {
   repository(owner: $owner, name: $name) {
     issues(first: 40, states: OPEN, labels: $labels, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes {
-        number title url body createdAt updatedAt
-        labels(first: 15) { nodes { name } }
-        assignees(first: 1) { totalCount }
-        comments(last: 15) { totalCount nodes { body createdAt author { __typename login } } }
-        closedByPullRequestsReferences(first: 5, includeClosedPrs: false) { nodes { state } }
-        timelineItems(last: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
-          nodes {
-            ... on CrossReferencedEvent {
-              source { ... on PullRequest { state repository { nameWithOwner } } }
-            }
-          }
-        }
+      nodes { ...Details }
+    }
+  }
+}";
+
+const ISSUE_QUERY: &str = "
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { issue(number: $number) { ...Details } }
+}";
+
+/// The part both issue queries share.
+const ISSUE_DETAILS: &str = "
+fragment Details on Issue {
+  number title url body state createdAt updatedAt
+  labels(first: 15) { nodes { name } }
+  assignees(first: 1) { totalCount }
+  comments(last: 15) { totalCount nodes { body createdAt author { __typename login } } }
+  closedByPullRequestsReferences(first: 5, includeClosedPrs: false) { nodes { state } }
+  timelineItems(last: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
+    nodes {
+      ... on CrossReferencedEvent {
+        source { ... on PullRequest { state repository { nameWithOwner } } }
       }
     }
   }
@@ -73,9 +82,51 @@ pub fn issues(repo: &str, label: Option<&str>) -> Result<Vec<Issue>> {
         // Projects write `good first issue` and `good-first-issue`; ask for both.
         variables["labels"] = json!([label, label.replace('-', " ")]);
     }
-    let data: RepositoryData<RawIssues> = graphql(ISSUES_QUERY, variables)?;
+    let data: RepositoryData<RawIssues> =
+        graphql(&format!("{ISSUES_QUERY}{ISSUE_DETAILS}"), variables)?;
     let raw = data.repository.with_context(|| format!("{repo} was not found"))?;
     Ok(raw.issues.nodes.into_iter().map(|issue| issue.into_issue(repo)).collect())
+}
+
+/// Reads one issue as it is right now. An issue that was closed is an error.
+pub fn issue(repo: &str, number: u32) -> Result<Issue> {
+    let mut variables = repo_variables(repo)?;
+    variables["number"] = json!(number);
+    let data: RepositoryData<RawOneIssue> =
+        graphql(&format!("{ISSUE_QUERY}{ISSUE_DETAILS}"), variables)?;
+    let issue = data
+        .repository
+        .and_then(|repository| repository.issue)
+        .with_context(|| format!("{repo}#{number} was not found"))?;
+    if issue.state != "OPEN" {
+        bail!("{repo}#{number} has been closed");
+    }
+    Ok(issue.into_issue(repo))
+}
+
+/// The account `gh` is logged in to.
+#[derive(Debug, Deserialize)]
+pub struct Account {
+    pub login: String,
+    pub id: u64,
+}
+
+pub fn me() -> Result<Account> {
+    let text = with_retries(|| gh(&["api", "user"], None))?;
+    serde_json::from_str(&text).context("GitHub sent an unexpected reply")
+}
+
+/// Forks a project into your account and returns the fork's name. An
+/// existing fork is reused, and your own project needs none.
+pub fn fork(repo: &str, me: &Account) -> Result<String> {
+    if repo.split('/').next().is_some_and(|owner| owner.eq_ignore_ascii_case(&me.login)) {
+        return Ok(repo.to_string());
+    }
+    let path = format!("repos/{repo}/forks");
+    let text = gh(&["api", "-X", "POST", &path, "-F", "default_branch_only=true"], None)?;
+    let fork: SearchItem =
+        serde_json::from_str(&text).context("GitHub sent an unexpected reply")?;
+    Ok(fork.full_name)
 }
 
 fn repo_variables(repo: &str) -> Result<Value> {
@@ -214,6 +265,11 @@ struct RawPull {
 }
 
 #[derive(Deserialize)]
+struct RawOneIssue {
+    issue: Option<RawIssue>,
+}
+
+#[derive(Deserialize)]
 struct RawIssues {
     issues: List<RawIssue>,
 }
@@ -225,6 +281,7 @@ struct RawIssue {
     title: String,
     url: String,
     body: String,
+    state: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     labels: Option<List<Name>>,
@@ -388,7 +445,7 @@ mod tests {
 
     fn raw_issue(changes: Value) -> Issue {
         let mut issue = json!({
-            "number": 1, "title": "Title", "url": "https://github.com/a/b/issues/1", "body": "",
+            "number": 1, "title": "Title", "url": "https://github.com/a/b/issues/1", "body": "", "state": "OPEN",
             "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-01T00:00:00Z",
             "labels": { "nodes": [{ "name": "bug" }] },
             "assignees": { "totalCount": 0 },

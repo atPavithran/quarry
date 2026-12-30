@@ -29,6 +29,8 @@ impl Sandbox {
             .args(arguments)
             .env("PATH", format!("{}:/usr/bin:/bin", self.0.display()))
             .env("QUARRY_HOME", self.0.join("home"))
+            .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .output()
             .unwrap()
     }
@@ -47,10 +49,13 @@ fn fake_github() -> String {
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
     format!(
         r#"case "$*" in
+*"api user"*) echo '{{"login":"me","id":7}}'; exit ;;
+*repos/acme/tool/forks*) echo '{{"full_name":"me/tool"}}'; exit ;;
 *search/repositories*) echo '{{"items":[{{"full_name":"acme/tool"}}]}}'; exit ;;
 esac
 case "$(cat)" in
 *pullRequests\(*) cat {data}/project.json ;;
+*'issue(number'*) cat {data}/issue.json ;;
 *) cat {data}/issues.json ;;
 esac"#
     )
@@ -110,6 +115,71 @@ fn the_app_needs_a_terminal() {
     let output = Sandbox::new("no-terminal").run(&[]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("quarry list"), "{}", stderr(&output));
+}
+
+/// Creates `acme/tool` and its fork on disk, and points github.com at them.
+fn with_git_projects(sandbox: Sandbox) -> Sandbox {
+    let folder = sandbox.0.display();
+    let script = format!(
+        "set -e; cd {folder}; mkdir -p git/me git/acme home
+         printf '[user]\\n name = t\\n email = t@example.com\\n' > gitconfig
+         git init -q -b main work; cd work; echo hi > README.md; echo rules > CONTRIBUTING.md
+         git add .; git commit -q -m first; cd ..
+         git clone -q --bare work git/acme/tool.git; git clone -q --bare work git/me/tool.git
+         printf '[url \"file://{folder}/git/\"]\\n insteadOf = https://github.com/\\n' > gitconfig
+         echo 'workspace = \"{folder}/oss\"' > home/config.toml"
+    );
+    let output = Command::new("sh")
+        .args(["-c", &script])
+        .env("GIT_CONFIG_GLOBAL", sandbox.0.join("gitconfig"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    sandbox
+}
+
+#[test]
+fn starting_an_issue_prepares_a_branch() {
+    let sandbox = with_git_projects(Sandbox::new("start").with_program("gh", &fake_github()));
+
+    let output = sandbox.run(&["start", "acme/tool#1"]);
+
+    let text = stdout(&output);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(text.contains("Branch: issue-1-fix-the-empty-config-crash"), "{text}");
+    assert!(text.contains("- CONTRIBUTING.md"), "{text}");
+
+    let git = |arguments: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(sandbox.0.join("oss/acme__tool"))
+            .args(arguments)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        stdout(&output).trim().to_string()
+    };
+    assert_eq!(git(&["branch", "--show-current"]), "issue-1-fix-the-empty-config-crash");
+    assert_eq!(git(&["config", "remote.origin.url"]), "https://github.com/me/tool.git");
+    assert_eq!(git(&["config", "remote.upstream.url"]), "https://github.com/acme/tool.git");
+    assert_eq!(git(&["config", "user.email"]), "7+me@users.noreply.github.com");
+
+    let again = sandbox.run(&["start", "acme/tool#1"]);
+    assert!(again.status.success(), "starting twice is fine: {}", stderr(&again));
+}
+
+#[test]
+fn a_folder_that_is_something_else_is_left_alone() {
+    let sandbox = with_git_projects(Sandbox::new("occupied").with_program("gh", &fake_github()));
+    let folder = sandbox.0.join("oss/acme__tool");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("mine.txt"), "keep me").unwrap();
+
+    let output = sandbox.run(&["start", "acme/tool#1"]);
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("already exists"), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(folder.join("mine.txt")).unwrap(), "keep me");
 }
 
 #[test]

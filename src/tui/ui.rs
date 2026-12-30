@@ -9,9 +9,10 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, List, Mode, Pane, Section};
+use super::text::{fit, wrap};
 use crate::rank::{Candidate, Lane};
 
 const LEFT_WIDTH: u16 = 26;
@@ -109,7 +110,11 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
     frame.render_widget(Paragraph::new(issue_lines(app, theme, right)), right);
     frame.render_widget(hint_line(app, theme).centered(), hints);
 
-    match app.mode {
+    match &app.mode {
+        Mode::Confirm { question, .. } => render_confirm(frame, question, theme),
+        Mode::Read { title, lines, scroll } => {
+            render_reader(frame, title, lines, *scroll, theme);
+        }
         Mode::Help => render_help(frame, theme),
         Mode::Startup => render_startup(frame, app, theme),
         _ => {}
@@ -175,13 +180,16 @@ fn prompt_line(app: &App, theme: &Theme, width: u16) -> Line<'static> {
     let used: usize = left.iter().map(|span| span.content.width()).sum();
     let room = usize::from(width).saturating_sub(used + 4);
     let right = match (&app.status, app.list(&app.current()).loading) {
+        (None, _) if app.busy.is_some() => {
+            Span::styled(fit(app.busy.as_deref().unwrap_or_default(), room), theme.ink)
+        }
         (Some(status), _) => Span::styled(fit(status, room), theme.ink),
         (None, Some(progress)) if progress.total > 0 => Span::styled(
             fit(&format!("reading projects {}/{}", progress.done, progress.total), room),
             theme.dim,
         ),
         (None, Some(_)) => Span::styled(fit("searching GitHub", room), theme.dim),
-        (None, None) => Span::styled(fit(&plural(app.visible().len(), "issue"), room), theme.faint),
+        (None, None) => Span::styled(fit(&plural(app.row_count(), "issue"), room), theme.faint),
     };
     spread(left, vec![right, Span::raw("  ")], width)
 }
@@ -201,6 +209,7 @@ fn section_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
         let name = match section {
             Section::ForYou => "For you",
             Section::Lane(lane) => lane.name(),
+            Section::Work => "My work",
             Section::Search(name) => name,
         };
         let is_loading = matches!(section, Section::ForYou | Section::Search(_))
@@ -231,6 +240,9 @@ fn section_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
 }
 
 fn issue_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
+    if app.current() == Section::Work {
+        return work_lines(app, theme, area);
+    }
     let visible = app.visible();
     if visible.is_empty() {
         return empty_message(app, theme, area.width);
@@ -249,11 +261,67 @@ fn issue_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
         let is_selected = row == app.cursor;
         let is_expanded = app.expanded.as_ref() == Some(&candidate.issue.key());
         let first = lines.len();
-        lines.push(issue_line(app, candidate, is_selected, is_expanded, theme, area.width));
+        let pin = if app.pins.contains(&candidate.issue.repo) { "* " } else { "" };
+        let language = candidate.project.language_name();
+        let line = Row {
+            title: &candidate.issue.title,
+            about: format!("{pin}{language} · {}", candidate.issue.repo),
+            when: app.now - candidate.issue.updated_at,
+            is_selected,
+            is_expanded,
+        };
+        lines.push(line.draw(app, theme, area.width));
         if is_expanded {
             lines.extend(details(app, candidate, theme, area.width));
         }
         if is_selected {
+            selected = (first, lines.len() - 1);
+        }
+    }
+    scroll(lines, selected.0, selected.1, area.height)
+}
+
+fn work_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
+    let visible = app.visible_work();
+    if visible.is_empty() {
+        return message(
+            "Nothing started yet.",
+            "Pick an issue from another list and press enter.",
+            theme,
+            area.width,
+        );
+    }
+    let mut lines = Vec::new();
+    let mut selected = (0, 0);
+    let mut stage = None;
+    for (row, work) in visible.iter().enumerate() {
+        if stage != Some(work.stage) {
+            if stage.is_some() {
+                lines.push(Line::default());
+            }
+            lines.push(group_line(work.stage.name(), theme, area.width));
+            stage = Some(work.stage);
+        }
+        let is_expanded = app.expanded.as_ref() == Some(&work.key());
+        let first = lines.len();
+        let line = Row {
+            title: &work.candidate.issue.title,
+            about: format!("{} · {}", work.candidate.project.language_name(), work.key()),
+            when: app.now - work.started_at,
+            is_selected: row == app.cursor,
+            is_expanded,
+        };
+        lines.push(line.draw(app, theme, area.width));
+        if is_expanded {
+            let room = usize::from(area.width).saturating_sub(DETAIL_INDENT + 2);
+            let rows = vec![
+                ("Folder", wrap(&work.folder.display().to_string(), room)),
+                ("Branch", vec![fit(&work.branch, room)]),
+                ("Link", vec![fit(&work.url(), room)]),
+            ];
+            lines.extend(detail_lines(rows, theme));
+        }
+        if row == app.cursor {
             selected = (first, lines.len() - 1);
         }
     }
@@ -272,11 +340,15 @@ fn empty_message(app: &App, theme: &Theme, width: u16) -> Vec<Line<'static>> {
     } else {
         ("No unclaimed issues here.", String::from("Press r to look again, or f to search."))
     };
+    message(title, &advice, theme, width)
+}
+
+fn message(title: &'static str, advice: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
     let room = usize::from(width).saturating_sub(6);
     let mut lines =
         vec![Line::default(), Line::from(vec![Span::raw("   "), Span::styled(title, theme.ink)])];
     lines.extend(
-        wrap(&advice, room)
+        wrap(advice, room)
             .into_iter()
             .map(|text| Line::from(vec![Span::raw("   "), Span::styled(text, theme.dim)])),
     );
@@ -291,41 +363,61 @@ fn group_line(name: &str, theme: &Theme, width: u16) -> Line<'static> {
     ])
 }
 
-fn issue_line(
-    app: &App,
-    candidate: &Candidate,
+/// One line of the right pane.
+struct Row<'a> {
+    title: &'a str,
+    about: String,
+    when: chrono::Duration,
     is_selected: bool,
     is_expanded: bool,
-    theme: &Theme,
-    width: u16,
-) -> Line<'static> {
-    let has_keyboard = is_selected && app.focus == Pane::Issues;
-    let pin = if app.pins.contains(&candidate.issue.repo) { "* " } else { "" };
-    let when = format!("{:>5}", short_age(app.now - candidate.issue.updated_at));
+}
 
-    // The title gets at least half the row; the project name gives way first.
-    let width_left = usize::from(width).saturating_sub(5 + when.width() + 2);
-    let about = format!("{pin}{} · {}", candidate.project.language_name(), candidate.issue.repo);
-    let about = fit(&about, width_left / 2);
-    let title = fit(&candidate.issue.title, width_left.saturating_sub(about.width() + 2));
+impl Row<'_> {
+    fn draw(&self, app: &App, theme: &Theme, width: u16) -> Line<'static> {
+        let has_keyboard = self.is_selected && app.focus == Pane::Issues;
+        let when = format!("{:>5}", short_age(self.when));
 
-    let title_style = if is_selected { theme.ink.add_modifier(Modifier::BOLD) } else { theme.ink };
-    let line = spread(
-        vec![
-            Span::styled(if is_expanded { "   ⌄ " } else { "   › " }, theme.faint),
-            Span::styled(title, title_style),
-        ],
-        vec![Span::styled(about, theme.dim), Span::styled(when, theme.dim), Span::raw("  ")],
-        width,
-    );
-    if has_keyboard { line.style(theme.selected) } else { line }
+        // The title gets at least half the row; the project name gives way first.
+        let room = usize::from(width).saturating_sub(5 + when.width() + 2);
+        let about = fit(&self.about, room / 2);
+        let title = fit(self.title, room.saturating_sub(about.width() + 2));
+
+        let title_style =
+            if self.is_selected { theme.ink.add_modifier(Modifier::BOLD) } else { theme.ink };
+        let line = spread(
+            vec![
+                Span::styled(if self.is_expanded { "   ⌄ " } else { "   › " }, theme.faint),
+                Span::styled(title, title_style),
+            ],
+            vec![Span::styled(about, theme.dim), Span::styled(when, theme.dim), Span::raw("  ")],
+            width,
+        );
+        if has_keyboard { line.style(theme.selected) } else { line }
+    }
+}
+
+const DETAIL_LABEL: usize = 10;
+const DETAIL_INDENT: usize = 7 + DETAIL_LABEL;
+
+/// Labels on the left, text on the right.
+fn detail_lines(rows: Vec<(&'static str, Vec<String>)>, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (label, texts) in rows {
+        for (index, text) in texts.into_iter().enumerate() {
+            let label = if index == 0 { label } else { "" };
+            lines.push(Line::from(vec![
+                Span::styled(format!("       {label:<DETAIL_LABEL$}"), theme.faint),
+                Span::styled(text, theme.dim),
+            ]));
+        }
+    }
+    lines
 }
 
 fn details(app: &App, candidate: &Candidate, theme: &Theme, width: u16) -> Vec<Line<'static>> {
-    const LABEL_WIDTH: usize = 10;
     const BODY_LINES: usize = 8;
     let issue = &candidate.issue;
-    let room = usize::from(width).saturating_sub(7 + LABEL_WIDTH + 2);
+    let room = usize::from(width).saturating_sub(DETAIL_INDENT + 2);
 
     let mut rows = vec![
         ("Issue", wrap(&format!("{}  {}", issue.key(), issue.title), room)),
@@ -366,17 +458,7 @@ fn details(app: &App, candidate: &Candidate, theme: &Theme, width: u16) -> Vec<L
         rows.push(("Says", says));
     }
 
-    let mut lines = Vec::new();
-    for (label, texts) in rows {
-        for (index, text) in texts.into_iter().enumerate() {
-            let label = if index == 0 { label } else { "" };
-            lines.push(Line::from(vec![
-                Span::styled(format!("       {label:<LABEL_WIDTH$}"), theme.faint),
-                Span::styled(text, theme.dim),
-            ]));
-        }
-    }
-    lines
+    detail_lines(rows, theme)
 }
 
 fn status_summary(candidate: &Candidate) -> String {
@@ -404,14 +486,19 @@ fn hint_line(app: &App, theme: &Theme) -> Line<'static> {
         (Mode::Find(_), _) => "enter search  |  esc cancel",
         (Mode::Filter, _) => "↑/↓ nav  |  enter keep  |  esc clear",
         (_, Pane::Sections) => "↑/↓ nav  |  → issues  |  f find  |  d remove search  |  ? help",
-        _ => "↑/↓ nav  |  ← lists  |  enter expand  |  o open  |  s skip  |  ? help",
+        _ if app.current() == Section::Work => {
+            "enter brief  |  e expand  |  o open  |  b AI brief  |  d drop  |  ? help"
+        }
+        _ => "↑/↓ nav  |  ← lists  |  enter start  |  e expand  |  o open  |  s skip  |  ? help",
     };
     Line::styled(hints, theme.dim)
 }
 
-const HELP: [(&str, &str); 14] = [
+const HELP: [(&str, &str); 17] = [
     ("↑ ↓ ← →", "move around (or h j k l)"),
-    ("enter, e", "show or hide details"),
+    ("e, space", "show or hide details"),
+    ("enter", "start: fork, clone and make a branch"),
+    ("", "  in My work: read the brief"),
     ("/", "filter the listed issues"),
     ("f", "find issues on GitHub: rust llm"),
     ("", "  size:small  stars:5000  label:bug"),
@@ -421,7 +508,8 @@ const HELP: [(&str, &str); 14] = [
     ("x", "block the project: never show it"),
     ("r", "look for new issues"),
     ("a", "turn AI review on or off"),
-    ("d", "remove a search (in the left pane)"),
+    ("b", "in My work: have Claude write a full brief"),
+    ("d", "remove a search, or stop tracking an issue"),
     ("q", "quit"),
     ("", ""),
 ];
@@ -457,6 +545,49 @@ fn render_startup(frame: &mut Frame, app: &App, theme: &Theme) {
         Line::styled("  ←/→ change  |  enter continue  |  q quit", theme.dim),
     ];
     dialog(frame, "quarry", lines, 56, theme);
+}
+
+fn render_confirm(frame: &mut Frame, question: &str, theme: &Theme) {
+    const WIDTH: u16 = 58;
+    let mut lines: Vec<Line> = wrap(question, usize::from(WIDTH) - 6)
+        .into_iter()
+        .map(|text| Line::styled(format!("  {text}"), theme.ink))
+        .collect();
+    lines.push(Line::default());
+    lines.push(Line::styled("  y yes  |  any other key: no", theme.dim));
+    dialog(frame, "sure?", lines, WIDTH, theme);
+}
+
+fn render_reader(frame: &mut Frame, title: &str, text: &[String], scroll: usize, theme: &Theme) {
+    let whole = frame.area();
+    let area = Rect { x: 2, y: 1, width: whole.width - 4, height: whole.height - 2 };
+    let block = boxed("brief", theme).style(theme.ground);
+    let [heading, _, body, hints] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(block.inner(area));
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    frame.render_widget(Line::styled(format!("  {title}"), theme.dim), heading);
+    let lines: Vec<Line> = text
+        .iter()
+        .skip(scroll)
+        .take(body.height.into())
+        .map(|line| {
+            let style = if line.starts_with('#') {
+                theme.ink.add_modifier(Modifier::BOLD)
+            } else {
+                theme.ink
+            };
+            Line::styled(format!("   {line}"), style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), body);
+    let hint = Line::styled("↑/↓ scroll  |  space page down  |  esc close", theme.dim);
+    frame.render_widget(hint.centered(), hints);
 }
 
 fn render_help(frame: &mut Frame, theme: &Theme) {
@@ -510,45 +641,6 @@ fn scroll(
     // One line of context keeps the group heading in view.
     let hidden = (last + 1).saturating_sub(height.into()).min(first.saturating_sub(1));
     lines.drain(..hidden);
-    lines
-}
-
-/// Cuts text to `width` columns, ending in `…` if something was cut.
-fn fit(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_string();
-    }
-    let mut cut = String::new();
-    let mut used = 1;
-    for c in text.chars() {
-        used += c.width().unwrap_or(0);
-        if used > width {
-            break;
-        }
-        cut.push(c);
-    }
-    if width > 0 {
-        cut.push('…');
-    }
-    cut
-}
-
-/// Breaks text into lines of at most `width` columns, at spaces if possible.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        if !line.is_empty() && line.width() + 1 + word.width() > width {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(&fit(word, width));
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
     lines
 }
 
@@ -607,7 +699,7 @@ mod tests {
     #[test]
     fn an_expanded_issue() {
         let mut app = app();
-        press(&mut app, "\n");
+        press(&mut app, "e");
         insta::assert_snapshot!(draw(&app, 100, 24));
     }
 
@@ -634,8 +726,26 @@ mod tests {
             review.ask_first = true;
             feed.candidates[1].apply_review(review);
         }
-        press(&mut app, "\n");
+        press(&mut app, "e");
         insta::assert_snapshot!(draw(&app, 100, 24));
+    }
+
+    #[test]
+    fn started_issues_and_their_brief() {
+        let mut app = app();
+        app.work = vec![crate::track::samples::work("acme/tool", 5)];
+        press(&mut app, "<jjjj>e");
+        insta::assert_snapshot!(draw(&app, 100, 20));
+        press(&mut app, "\n");
+        insta::assert_snapshot!(draw(&app, 100, 20));
+    }
+
+    #[test]
+    fn starting_asks_first() {
+        let mut app = app();
+        app.workspace = "~/Projects/oss".into();
+        press(&mut app, "\n");
+        insta::assert_snapshot!(draw(&app, 100, 20));
     }
 
     #[test]
@@ -646,11 +756,16 @@ mod tests {
     #[test]
     fn every_size_can_be_drawn() {
         let mut app = app();
-        press(&mut app, "G\n");
+        app.work = vec![crate::track::samples::work("acme/tool", 5)];
+        press(&mut app, "Ge");
         for width in 1..90 {
             for height in 1..30 {
                 draw(&app, width, height);
             }
+        }
+        press(&mut app, "<jjjj>\n");
+        for width in 1..90 {
+            draw(&app, width, 12);
         }
     }
 
@@ -659,12 +774,5 @@ mod tests {
         let mut app = app();
         press(&mut app, "G");
         assert!(draw(&app, 100, 14).contains("Retry failed uploads"));
-    }
-
-    #[test]
-    fn text_is_cut_by_columns_not_letters() {
-        assert_eq!(fit("短い文章です", 7), "短い文…");
-        assert_eq!(fit("short", 5), "short");
-        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
     }
 }
