@@ -74,6 +74,17 @@ fn lists_unclaimed_issues_of_a_project() {
 }
 
 #[test]
+fn finds_issues_by_language() {
+    let sandbox = Sandbox::new("find").with_program("gh", &fake_github());
+
+    let text = stdout(&sandbox.run(&["find", "go"]));
+    assert!(text.contains("acme/tool#1"), "{text}");
+
+    let text = stdout(&sandbox.run(&["find", "go", "size:large"]));
+    assert!(text.contains("No unclaimed issues found"), "{text}");
+}
+
+#[test]
 fn a_missing_login_is_explained() {
     let script = "cat > /dev/null; echo 'please run: gh auth login' >&2; exit 4";
     let output = Sandbox::new("login").with_program("gh", script).run(&["repo", "acme/tool"]);
