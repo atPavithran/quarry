@@ -8,3 +8,4 @@ Changes a user would notice, newest first.
 - `quarry find rust llm` finds issues by language, framework or topic.
 - `quarry refresh` collects suggestions from AI projects and developer tools; `quarry list` shows them.
 - Settings live in `~/.config/quarry/config.toml`: topics, minimum stars, pins and blocks.
+- Running `quarry` opens a full-screen app to browse, filter, search, skip, pin and block.
