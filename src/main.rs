@@ -1,11 +1,13 @@
 //! Entry point for the `quarry` command.
 
+mod config;
 mod discover;
 mod github;
 mod issues;
 mod output;
 mod rank;
 mod search;
+mod store;
 
 use std::io::IsTerminal;
 
@@ -13,8 +15,10 @@ use anyhow::Result;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 
+use config::Config;
 use rank::Candidate;
 use search::Search;
+use store::{FOR_YOU, Store};
 
 /// Find open source issues worth working on.
 #[derive(Parser)]
@@ -26,6 +30,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Show the saved "For you" list
+    List,
+    /// Look for new "For you" issues
+    Refresh,
     /// Find issues by language, framework or topic
     ///
     /// Filters: size:small, stars:5000, label:bug
@@ -43,25 +51,44 @@ enum Task {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Task::List => list(),
+        Task::Refresh => refresh(),
         Task::Find { words } => find(&words.join(" ")),
         Task::Repo { name } => list_project(&name),
     }
 }
 
-/// Projects with fewer stars are left out unless the search says otherwise.
-const MIN_STARS: u32 = 1_000;
+fn list() -> Result<()> {
+    match Store::open(&config::data_folder()?)?.feed(FOR_YOU)? {
+        Some(feed) => print!("{}", output::candidates(&feed.candidates)),
+        None => println!("Nothing saved yet. Run `quarry refresh` first."),
+    }
+    Ok(())
+}
+
+fn refresh() -> Result<()> {
+    let store = Store::open(&config::data_folder()?)?;
+    let failed = discover::refresh(&store, &Config::load()?, &show_progress)?;
+    finish_progress(failed);
+    println!("Done. See the list with `quarry list`.");
+    Ok(())
+}
 
 fn find(words: &str) -> Result<()> {
     let search = Search::parse(words)?;
-    let found = discover::find(&search, MIN_STARS, &show_progress)?;
+    let found = discover::find(&search, &Config::load()?, &show_progress)?;
+    finish_progress(found.failed);
+    print!("{}", output::candidates(&found.candidates));
+    Ok(())
+}
+
+fn finish_progress(failed: usize) {
     if std::io::stderr().is_terminal() {
         eprintln!();
     }
-    print!("{}", output::candidates(&found.candidates));
-    if found.failed > 0 {
-        eprintln!("{} projects could not be read and were skipped.", found.failed);
+    if failed > 0 {
+        eprintln!("{failed} projects could not be read and were skipped.");
     }
-    Ok(())
 }
 
 fn show_progress(done: usize, total: usize) {

@@ -27,7 +27,7 @@ pub enum Size {
 }
 
 /// The reason to pick an issue. Each issue is shown in one lane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lane {
     QuickWin,
     Profile,
@@ -151,7 +151,9 @@ fn is_actionable(issue: &Issue) -> bool {
     // What is left after a prefix such as `[Bug]:`.
     let subject = title.rsplit(']').next().unwrap_or_default().trim_matches([':', ' ']);
     let says_little = subject.chars().count() < 6;
-    let asks = ["how ", "why ", "question", "help "].iter().any(|word| subject.starts_with(word));
+    let asks = ["how ", "why ", "question", "help ", "discussion"]
+        .iter()
+        .any(|word| subject.starts_with(word));
     let is_scan_dump = title.contains("scan findings");
     if says_little || asks || is_scan_dump {
         return false;
@@ -212,15 +214,16 @@ pub fn lane(size: Size, project: &Project) -> Lane {
 
 /// Higher is better. The project's language plays no part on purpose.
 fn score(issue: &Issue, project: &Project, claim: Claim, now: DateTime<Utc>) -> i32 {
-    // The cast is safe: a rate is between 0 and 1.
-    let merge_points = project.merge_rate().map_or(10, |rate| (rate * 40.0) as i32);
+    // Up to 40 points. The extra 2 and 5 keep "3 of 3 merged" from beating
+    // "40 of 45 merged".
+    let merge_points = (project.outside_merged + 2) * 40 / (project.outside_closed + 5);
 
     let body = issue.body.to_lowercase();
     let explains_itself =
         ["reproduc", "expected", "```", "steps to"].iter().any(|sign| body.contains(sign));
     let too_short = issue.body.trim().len() < 40;
 
-    let mut score = merge_points;
+    let mut score = merge_points as i32;
     score += if explains_itself { 15 } else { 0 };
     score -= if too_short { 20 } else { 0 };
     score += if issue.has_label(&["good first", "good-first", "help wanted", "help-wanted"]) {
@@ -247,8 +250,8 @@ pub fn is_welcoming(project: &Project) -> bool {
     !project.archived && project.merge_rate().is_none_or(|rate| rate >= LOWEST_RATE)
 }
 
-/// The best candidates, without letting one project fill the list.
-pub fn pick(mut candidates: Vec<Candidate>, limit: usize, per_project: usize) -> Vec<Candidate> {
+/// The best candidates of each lane, without letting one project fill the list.
+pub fn pick(mut candidates: Vec<Candidate>, per_lane: usize, per_project: usize) -> Vec<Candidate> {
     candidates
         .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.issue.key().cmp(&b.issue.key())));
     let mut shown: HashMap<String, usize> = HashMap::new();
@@ -257,7 +260,12 @@ pub fn pick(mut candidates: Vec<Candidate>, limit: usize, per_project: usize) ->
         *count += 1;
         *count <= per_project
     });
-    candidates.truncate(limit);
+    let mut in_lane: HashMap<Lane, usize> = HashMap::new();
+    candidates.retain(|candidate| {
+        let count = in_lane.entry(candidate.lane).or_default();
+        *count += 1;
+        *count <= per_lane
+    });
     candidates
 }
 
