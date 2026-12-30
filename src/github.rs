@@ -47,6 +47,18 @@ query($owner: String!, $name: String!, $labels: [String!]) {
   }
 }";
 
+/// Names of projects matching a search, best first by `sort`.
+pub fn search_projects(query: &str, sort: &str, limit: usize) -> Result<Vec<String>> {
+    let query = format!("q={query}");
+    let sort = format!("sort={sort}");
+    let limit = format!("per_page={limit}");
+    let arguments =
+        ["api", "-X", "GET", "search/repositories", "-f", &query, "-f", &sort, "-f", &limit];
+    let reply: SearchReply = serde_json::from_str(&with_retries(|| gh(&arguments, None))?)
+        .context("GitHub sent an unexpected reply")?;
+    Ok(reply.items.into_iter().map(|item| item.full_name).collect())
+}
+
 /// Reads a project and how it treats outside pull requests.
 pub fn project(repo: &str) -> Result<Project> {
     let data: RepositoryData<RawProject> = graphql(PROJECT_QUERY, repo_variables(repo)?)?;
@@ -151,6 +163,16 @@ fn clean_body(text: &str) -> String {
 #[derive(Deserialize)]
 struct Response<T> {
     data: T,
+}
+
+#[derive(Deserialize)]
+struct SearchReply {
+    items: Vec<SearchItem>,
+}
+
+#[derive(Deserialize)]
+struct SearchItem {
+    full_name: String,
 }
 
 #[derive(Deserialize)]
