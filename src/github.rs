@@ -82,16 +82,39 @@ query($owner: String!, $name: String!, $number: Int!, $branch: String!, $hasBran
   }
 }
 fragment Pull on PullRequest {
-  number state headRefOid
+  number state url headRefOid mergeable
   author { __typename login }
   comments(last: 20) { nodes { ...Remark } }
-  reviews(last: 10) {
-    nodes { id state submittedAt authorAssociation author { __typename login } }
+  reviews(last: 20) {
+    nodes { id url body state submittedAt authorAssociation author { __typename login } }
   }
-  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  reviewThreads(last: 30) {
+    nodes {
+      isResolved path line
+      comments(last: 10) {
+        nodes { id url body createdAt authorAssociation author { __typename login } }
+      }
+    }
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        committedDate
+        statusCheckRollup {
+          state
+          contexts(first: 100) {
+            nodes {
+              ... on CheckRun { name conclusion detailsUrl }
+              ... on StatusContext { context state targetUrl }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 fragment Remark on IssueComment {
-  id createdAt authorAssociation author { __typename login }
+  id url body createdAt authorAssociation author { __typename login }
 }";
 
 /// Names of projects matching a search, best first by `sort`.
@@ -441,17 +464,32 @@ struct RawWatchedPull {
     repository: Option<RawRepositoryName>,
     number: u32,
     state: String,
+    url: String,
     head_ref_oid: String,
+    mergeable: String,
     author: Option<RawAuthor>,
     comments: List<RawRemark>,
     reviews: List<RawReview>,
+    review_threads: List<RawThread>,
     commits: List<RawCommit>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThread {
+    is_resolved: bool,
+    path: String,
+    /// Missing when the line is gone.
+    line: Option<u32>,
+    comments: List<RawRemark>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawRemark {
     id: String,
+    url: String,
+    body: String,
     created_at: DateTime<Utc>,
     author_association: String,
     author: Option<RawAuthor>,
@@ -461,6 +499,8 @@ struct RawRemark {
 #[serde(rename_all = "camelCase")]
 struct RawReview {
     id: String,
+    url: String,
+    body: String,
     state: String,
     /// Missing while the reviewer is still writing.
     submitted_at: Option<DateTime<Utc>>,
@@ -476,7 +516,50 @@ struct RawCommit {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawChecks {
-    status_check_rollup: Option<RawState>,
+    committed_date: DateTime<Utc>,
+    status_check_rollup: Option<RawRollup>,
+}
+
+#[derive(Deserialize)]
+struct RawRollup {
+    state: String,
+    contexts: List<RawCheck>,
+}
+
+/// GitHub has two kinds of checks, with different names for the same things.
+#[derive(Deserialize)]
+struct RawCheck {
+    #[serde(alias = "context")]
+    name: String,
+    /// Missing while the check is running.
+    #[serde(alias = "state")]
+    conclusion: Option<String>,
+    #[serde(rename = "detailsUrl", alias = "targetUrl")]
+    url: Option<String>,
+}
+
+impl RawRollup {
+    /// Names and links of the checks that failed.
+    fn failed(self, pull_url: &str) -> Vec<(String, String)> {
+        let all_checks = format!("{pull_url}/checks");
+        let mut failed: Vec<_> = self
+            .contexts
+            .nodes
+            .into_iter()
+            .filter(|check| {
+                matches!(
+                    check.conclusion.as_deref(),
+                    Some("FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE")
+                )
+            })
+            .map(|check| (clean(&check.name), check.url.unwrap_or_else(|| all_checks.clone())))
+            .collect();
+        // Some projects have more checks than fit in one reply.
+        if failed.is_empty() && matches!(self.state.as_str(), "FAILURE" | "ERROR") {
+            failed.push((String::from("a check"), all_checks));
+        }
+        failed
+    }
 }
 
 impl RawSnapshot {
@@ -525,8 +608,18 @@ impl RawSnapshot {
 
 impl RawWatchedPull {
     fn into_pull(self) -> Pull {
-        let checks =
-            self.commits.nodes.into_iter().next().and_then(|c| c.commit.status_check_rollup);
+        let commit = self.commits.nodes.into_iter().next().map(|node| node.commit);
+        let pushed_at = commit.as_ref().map(|commit| commit.committed_date).unwrap_or_default();
+        let checks = commit.and_then(|commit| commit.status_check_rollup);
+        let threads = self.review_threads.nodes.into_iter().flat_map(|thread| {
+            let line = thread.line.map(|line| format!(":{line}")).unwrap_or_default();
+            let place = clean(&format!("{}{line}", thread.path));
+            thread.comments.nodes.into_iter().map(move |comment| Remark {
+                place: Some(place.clone()),
+                is_resolved: thread.is_resolved,
+                ..comment.into_remark()
+            })
+        });
         Pull {
             number: self.number,
             state: match self.state.as_str() {
@@ -535,8 +628,10 @@ impl RawWatchedPull {
                 _ => PullState::Closed,
             },
             commit: self.head_ref_oid,
-            checks_failed: checks
-                .is_some_and(|checks| matches!(checks.state.as_str(), "FAILURE" | "ERROR")),
+            pushed_at,
+            failed_checks: checks.map(|checks| checks.failed(&self.url)).unwrap_or_default(),
+            has_conflicts: self.mergeable == "CONFLICTING",
+            threads: threads.collect(),
             comments: self.comments.nodes.into_iter().map(RawRemark::into_remark).collect(),
             reviews: self.reviews.nodes.into_iter().filter_map(RawReview::into_review).collect(),
         }
@@ -545,7 +640,8 @@ impl RawWatchedPull {
 
 impl RawRemark {
     fn into_remark(self) -> Remark {
-        remark(self.id, self.author, &self.author_association, self.created_at)
+        let said = (self.id, self.url, self.body);
+        remark(said, self.author, &self.author_association, self.created_at)
     }
 }
 
@@ -558,11 +654,17 @@ impl RawReview {
             _ => return None,
         };
         let at = self.submitted_at?;
-        Some((remark(self.id, self.author, &self.author_association, at), verdict))
+        let said = (self.id, self.url, self.body);
+        Some((remark(said, self.author, &self.author_association, at), verdict))
     }
 }
 
-fn remark(id: String, author: Option<RawAuthor>, association: &str, at: DateTime<Utc>) -> Remark {
+fn remark(
+    (id, url, body): (String, String, String),
+    author: Option<RawAuthor>,
+    association: &str,
+    at: DateTime<Utc>,
+) -> Remark {
     let is_bot = author.as_ref().is_some_and(|author| author.kind == "Bot");
     Remark {
         id,
@@ -570,6 +672,10 @@ fn remark(id: String, author: Option<RawAuthor>, association: &str, at: DateTime
         is_bot,
         is_maintainer: is_team(association),
         at,
+        body: clean_body(&body),
+        url,
+        place: None,
+        is_resolved: false,
     }
 }
 
@@ -763,14 +869,30 @@ mod tests {
         let pull = |number: u32, login: &str| {
             json!({
                 "number": number, "state": "OPEN", "headRefOid": "abc", "author": author(login),
+                "url": "https://github.com/a/b/pull/8", "mergeable": "CONFLICTING",
                 "comments": { "nodes": [] },
+                "reviewThreads": { "nodes": [{
+                    "isResolved": false, "path": "src/lib.rs", "line": 12,
+                    "comments": { "nodes": [{
+                        "id": "t1", "url": "https://github.com/a/b/pull/8#t1", "body": "Rename this",
+                        "createdAt": "2026-12-01T00:00:00Z", "authorAssociation": "MEMBER",
+                        "author": author("ann"),
+                    }] },
+                }] },
                 "reviews": { "nodes": [
-                    { "id": "r1", "state": "APPROVED", "submittedAt": "2026-12-01T00:00:00Z",
+                    { "id": "r1", "url": "", "body": "", "state": "APPROVED", "submittedAt": "2026-12-01T00:00:00Z",
                       "authorAssociation": "MEMBER", "author": author("ann") },
-                    { "id": "r2", "state": "PENDING", "submittedAt": null,
+                    { "id": "r2", "url": "", "body": "", "state": "PENDING", "submittedAt": null,
                       "authorAssociation": "MEMBER", "author": author("ann") },
                 ] },
-                "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "FAILURE" } } }] },
+                "commits": { "nodes": [{ "commit": {
+                    "committedDate": "2026-12-01T00:00:00Z",
+                    "statusCheckRollup": { "state": "FAILURE", "contexts": { "nodes": [
+                        { "name": "lint", "conclusion": "FAILURE", "detailsUrl": "https://ci.example/1" },
+                        { "name": "slow", "conclusion": null, "detailsUrl": "https://ci.example/2" },
+                        { "context": "cla", "state": "SUCCESS", "targetUrl": null },
+                    ] } },
+                } }] },
             })
         };
         let mention = |number: u32, login: &str| {
@@ -791,7 +913,9 @@ mod tests {
 
         assert_eq!(snapshot.rivals, [(9, "bob".to_string())]);
         let pull = snapshot.pull.unwrap();
-        assert_eq!((pull.number, pull.checks_failed, pull.reviews.len()), (8, true, 1));
+        assert_eq!((pull.number, pull.has_conflicts, pull.reviews.len()), (8, true, 1));
+        assert_eq!(pull.failed_checks, [("lint".to_string(), "https://ci.example/1".to_string())]);
+        assert_eq!(pull.threads[0].place.as_deref(), Some("src/lib.rs:12"));
     }
 
     #[test]
@@ -801,6 +925,7 @@ mod tests {
             json!({
                 "repository": { "nameWithOwner": repo },
                 "number": number, "state": "OPEN", "headRefOid": "abc", "author": author,
+                "url": "", "mergeable": "UNKNOWN", "reviewThreads": { "nodes": [] },
                 "comments": { "nodes": [] }, "reviews": { "nodes": [] }, "commits": { "nodes": [] },
             })
         };

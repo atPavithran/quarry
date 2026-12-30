@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -242,6 +242,20 @@ impl Runner {
                 let work = self.find_work(&key)?;
                 self.app.busy = Some(String::from("pushing"));
                 self.in_background(move || Message::Pushed { key, result: workspace::push(&work) });
+            }
+            Action::CleanUp(key) => {
+                workspace::clean_up(
+                    &self.find_work(&key)?,
+                    &self.app.work,
+                    &self.config.workspace()?,
+                )?;
+                self.store.update_work(&key, |work| {
+                    work.folder = PathBuf::new();
+                    work.branch.clear();
+                })?;
+                self.app.changes.remove(&key);
+                self.app.work = self.store.work()?;
+                self.app.status = Some(String::from("Cleaned up"));
             }
             Action::Check => self.check_started_issues(),
             Action::Seen(key) => {
@@ -680,7 +694,11 @@ fn editor(file: &Path) -> Command {
     command
 }
 
+/// Links of checks are chosen by whoever set them up, so only web pages open.
 fn open_in_browser(url: &str) -> Result<()> {
+    if !url.starts_with("https://") {
+        bail!("not a web page: {url}");
+    }
     let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     Command::new(program)
         .arg(url)

@@ -34,7 +34,8 @@ Press `enter` on an issue in My work. The page shows your commits, files that ar
 | `t` | Opens a terminal in the project, on the issue's branch |
 | `p` | Shows the pull request text. `e` edits it, and `enter` opens the pull request after you confirm. Once it is open, `p` pushes new commits |
 | `v` / `b` | Read the brief / have Claude write a full one |
-| `o` / `i` | Open the pull request / the issue in the browser |
+| `↑` `↓` | Select a comment, review or failed check |
+| `o` / `i` | Open the pull request, or what is selected / the issue in the browser |
 | `r` | Ask GitHub for news |
 
 Close Claude Code or the terminal to come back to quarry.
@@ -50,3 +51,13 @@ It is saved in `~/.local/share/quarry/handoffs/`, outside the project, so you ca
 Claude Code writes the title and description when it finishes, as the handoff asks. Without that, quarry suggests one from your commits, using the project's own template if it has one. Edit it until you would say it yourself: it goes out under your name.
 
 `quarry raise <link>` does the same from the command line.
+
+### Feedback
+
+The page of an open pull request shows every comment, review and failed check, newest first. What you still have to handle is marked **to do**, until you push a new commit or the comment is resolved.
+
+- `enter` hands everything marked to do to Claude Code, with the lines of code it is about.
+- `o` on a comment opens it in the browser, where you reply. quarry never replies for you.
+- `p` pushes the new commits.
+
+After the merge, `enter` deletes the local copy. It refuses when there are uncommitted files or commits that were never pushed. Files that git ignores, such as build output or `.env`, are deleted too. The issue stays in **My work** as a record.

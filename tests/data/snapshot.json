@@ -36,7 +36,9 @@
                   "author": {
                     "__typename": "User",
                     "login": "ann"
-                  }
+                  },
+                  "url": "https://github.com/acme/tool/pull/5#r1",
+                  "body": "Please add a test."
                 }
               ]
             },
@@ -45,11 +47,20 @@
                 {
                   "commit": {
                     "statusCheckRollup": {
-                      "state": "SUCCESS"
-                    }
+                      "state": "SUCCESS",
+                      "contexts": {
+                        "nodes": []
+                      }
+                    },
+                    "committedDate": "2026-12-29T00:00:00Z"
                   }
                 }
               ]
+            },
+            "url": "https://github.com/acme/tool/pull/5",
+            "mergeable": "MERGEABLE",
+            "reviewThreads": {
+              "nodes": []
             }
           }
         ]

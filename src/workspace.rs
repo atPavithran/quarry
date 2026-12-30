@@ -223,6 +223,37 @@ pub fn raise(work: &Work, draft: &Draft) -> Result<u32> {
     github::create_pull(&work.candidate.issue.repo, &head, draft)
 }
 
+/// Deletes the local copy of a merged issue, or only its branch when another
+/// issue still uses the folder. Refuses when anything would be lost.
+pub fn clean_up(work: &Work, all: &[Work], workspace: &Path) -> Result<()> {
+    let folder = existing_folder(work)?;
+    let name =
+        folder_name(&work.candidate.issue.repo).context("the project has an unusual name")?;
+    if folder != workspace.join(name) || fs::symlink_metadata(folder)?.is_symlink() {
+        bail!("{} is not in your workspace; delete it yourself", folder.display());
+    }
+    if !git(Some(folder), &["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
+        bail!("some files are not committed, so nothing was deleted");
+    }
+    let is_shared =
+        all.iter().any(|other| other.folder == work.folder && other.key() != work.key());
+    let yours = if is_shared { vec![work.branch.as_str()] } else { vec!["HEAD", "--branches"] };
+    let not_only_here = ["--not", BASE, "--remotes", "--"];
+    let count = [&["rev-list", "--count"], &yours[..], &not_only_here].concat();
+    if git(Some(folder), &count)? != "0" {
+        bail!("some commits are only on this computer, so nothing was deleted");
+    }
+    if is_shared {
+        git(Some(folder), &["switch", "--quiet", "--detach", BASE])?;
+        git(Some(folder), &["branch", "--quiet", "-D", &work.branch])?;
+        return Ok(());
+    }
+    if !git(Some(folder), &["stash", "list"])?.is_empty() {
+        bail!("there is stashed work, so nothing was deleted");
+    }
+    fs::remove_dir_all(folder).with_context(|| format!("could not delete {}", folder.display()))
+}
+
 /// Pushes the branch to your fork. Never forces, so nothing there is lost.
 pub fn push(work: &Work) -> Result<()> {
     let refs = format!("refs/heads/{0}:refs/heads/{0}", work.branch);
@@ -447,6 +478,41 @@ mod tests {
         for bad in ["acme", "acme/..", "../tool", "a/b/c", "-x/tool", "/tool", "a/", "a b/c"] {
             assert_eq!(folder_name(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn cleaning_up_never_loses_work() {
+        let workspace = std::env::temp_dir().join(format!("quarry-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&workspace);
+        let folder = workspace.join("acme__tool");
+        fs::create_dir_all(&folder).unwrap();
+        let run = |arguments: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            git(Some(&folder), &[&who[..], arguments].concat()).unwrap();
+        };
+        run(&["init", "--quiet", "--initial-branch=main"]);
+        run(&["commit", "--quiet", "--allow-empty", "--message=first"]);
+        run(&["update-ref", BASE, "HEAD"]);
+        run(&["switch", "--quiet", "--create", "issue-1"]);
+        let mut work = crate::track::samples::work("acme/tool", 1);
+        work.folder = folder.clone();
+
+        fs::write(folder.join("new.txt"), "x").unwrap();
+        assert!(clean_up(&work, &[], &workspace).is_err(), "a file is not committed");
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "--message=second"]);
+        assert!(clean_up(&work, &[], &workspace).is_err(), "a commit is not pushed");
+        run(&["update-ref", "refs/remotes/origin/issue-1", "HEAD"]);
+        assert!(clean_up(&work, &[], Path::new("/elsewhere")).is_err(), "not the workspace");
+
+        let mut other = work.clone();
+        other.candidate.issue.number = 2;
+        clean_up(&work, &[work.clone(), other], &workspace).unwrap();
+        assert!(folder.exists(), "another issue uses it");
+        run(&["switch", "--quiet", "--create", "issue-1", "refs/remotes/origin/issue-1"]);
+        clean_up(&work, &[work.clone()], &workspace).unwrap();
+        assert!(!folder.exists());
+        fs::remove_dir_all(&workspace).unwrap();
     }
 
     #[test]

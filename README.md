@@ -118,8 +118,8 @@
     <td width="50%" valign="top"><samp>
       <b>Follows what you started</b>
       <br><br>
-      Notices replies, reviews, failed checks, merges and competing pull requests. Each is
-      reported once.
+      Shows reviews, comments and failed checks next to your work. Hand them to Claude Code,
+      or open one in the browser to reply.
     </samp></td>
   </tr>
 </table>

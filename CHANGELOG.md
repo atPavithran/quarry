@@ -15,3 +15,4 @@ Changes a user would notice, newest first.
 - Press `n` (or run `quarry add <link>`) to keep any GitHub issue in My work, and set it up later.
 - An issue in My work has its own page, with your commits, news and the next step. From there, `c` hands it to Claude Code and `t` opens a terminal.
 - `p` on the page of an issue shows the pull request, lets you edit it, and opens it after you confirm. Later it pushes new commits.
+- The page of an issue shows comments, reviews and failed checks. Hand what is open to Claude Code, or press `o` to reply in the browser. After a merge, it can delete the local copy.
