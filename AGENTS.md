@@ -30,6 +30,7 @@ Commit types: `feat fix docs style refactor perf test build ci chore revert rele
 | `scripts/commit-msg.sh` | Badly formed commit messages and PR titles | Commit, CI |
 | `cargo test` | Wrong behaviour | Push, CI |
 | Release build and smoke test | A binary that does not build or start | CI |
+| Kani proof | A project name that could escape the workspace folder | CI |
 | Weekly job | macOS breakage, dependencies with known security holes | Mondays |
 
 ## Rules

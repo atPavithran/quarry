@@ -21,6 +21,10 @@ pub struct Config {
     pub blocks: Vec<String>,
     /// The Claude model that reviews issues, when AI is on.
     pub review_model: String,
+    /// The Claude model that writes briefs, when AI is on.
+    pub brief_model: String,
+    /// Where projects are cloned.
+    pub workspace: String,
 }
 
 impl Default for Config {
@@ -41,6 +45,8 @@ impl Default for Config {
             pins: Vec::new(),
             blocks: Vec::new(),
             review_model: String::from("haiku"),
+            brief_model: String::from("sonnet"),
+            workspace: String::from("~/Projects/oss"),
         }
     }
 }
@@ -54,6 +60,13 @@ impl Config {
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+        }
+    }
+
+    pub fn workspace(&self) -> Result<PathBuf> {
+        match self.workspace.strip_prefix("~/") {
+            Some(rest) => Ok(home()?.join(rest)),
+            None => Ok(PathBuf::from(&self.workspace)),
         }
     }
 }

@@ -10,11 +10,13 @@ mod process;
 mod rank;
 mod search;
 mod store;
+mod track;
 mod tui;
+mod workspace;
 
 use std::io::IsTerminal;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 
@@ -55,6 +57,11 @@ enum Task {
         #[arg(required = true)]
         words: Vec<String>,
     },
+    /// Fork a project, clone it and make a branch for one issue
+    Start {
+        /// Such as acme/tool#42
+        issue: String,
+    },
     /// Show a blocked project again
     Unblock {
         /// Such as acme/tool
@@ -84,6 +91,7 @@ fn main() -> Result<()> {
         Task::List => list(),
         Task::Refresh => refresh(),
         Task::Find { words } => find(&words.join(" ")),
+        Task::Start { issue } => start(&issue),
         Task::Unblock { name } => Store::open(&config::data_folder()?)?.unmark(&name, Mark::Block),
         Task::Repo { name } => list_project(&name),
     }
@@ -94,6 +102,23 @@ fn list() -> Result<()> {
         Some(feed) => print!("{}", output::candidates(&feed.candidates)),
         None => println!("Nothing saved yet. Run `quarry refresh` first."),
     }
+    Ok(())
+}
+
+fn start(key: &str) -> Result<()> {
+    let (repo, number) = key
+        .split_once('#')
+        .and_then(|(repo, number)| Some((repo, number.parse().ok()?)))
+        .with_context(|| format!("{key:?} should look like owner/name#42"))?;
+    let store = Store::open(&config::data_folder()?)?;
+    let project = github::project(repo)?;
+    let candidate = Candidate::new(github::issue(&project.name, number)?, project, Utc::now())
+        .with_context(|| format!("{key} is taken, or is not something to code"))?;
+
+    let mut work = workspace::start(&candidate, &Config::load()?.workspace()?)?;
+    work.brief = workspace::basic_brief(&work);
+    store.save_work(&work)?;
+    println!("{}", work.brief);
     Ok(())
 }
 

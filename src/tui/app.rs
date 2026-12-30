@@ -11,12 +11,16 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::rank::{Candidate, Lane};
 use crate::store::Feed;
+use crate::track::Work;
+
+use super::text::wrap_document;
 
 /// A row of the left pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Section {
     ForYou,
     Lane(Lane),
+    Work,
     Search(String),
 }
 
@@ -36,6 +40,17 @@ pub enum Mode {
     Filter,
     /// Typing a new GitHub search.
     Find(String),
+    /// Waiting for a yes or no before doing something that is hard to undo.
+    Confirm {
+        question: String,
+        action: Action,
+    },
+    /// Reading a brief.
+    Read {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
     Help,
 }
 
@@ -59,6 +74,12 @@ pub enum Action {
     Pin(String),
     Unpin(String),
     Block(String),
+    /// Fork, clone and branch for the issue with this key.
+    Start(String),
+    /// Have Claude write the full brief.
+    WriteBrief(String),
+    /// Stop tracking an issue. Its folder stays.
+    Drop(String),
 }
 
 /// Issues in one list, and whether more are on the way.
@@ -78,9 +99,16 @@ pub struct Progress {
 #[derive(Debug, Clone)]
 pub struct App {
     pub now: DateTime<Utc>,
+    /// Columns of the terminal, for wrapping long text.
+    pub width: u16,
     pub for_you: List,
     pub searches: Vec<(String, List)>,
+    pub work: Vec<Work>,
     pub pins: BTreeSet<String>,
+    /// Where projects are cloned, for showing.
+    pub workspace: String,
+    /// Slow work on one issue, such as cloning it.
+    pub busy: Option<String>,
     pub ai: bool,
     /// How many issues Claude has reviewed, while it is busy.
     pub reviewing: Option<Progress>,
@@ -115,9 +143,13 @@ impl App {
     pub fn new(now: DateTime<Utc>, for_you: List, searches: Vec<(String, List)>) -> Self {
         Self {
             now,
+            width: 100,
             for_you,
             searches,
+            work: Vec::new(),
             pins: BTreeSet::new(),
+            workspace: String::new(),
+            busy: None,
             ai: false,
             reviewing: None,
             section: 0,
@@ -133,6 +165,7 @@ impl App {
     pub fn sections(&self) -> Vec<Section> {
         let mut sections = vec![Section::ForYou];
         sections.extend(Lane::ALL.map(Section::Lane));
+        sections.push(Section::Work);
         sections.extend(self.searches.iter().map(|(name, _)| Section::Search(name.clone())));
         sections
     }
@@ -144,7 +177,7 @@ impl App {
     /// The list a section shows. Lanes are parts of "For you".
     pub fn list(&self, section: &Section) -> &List {
         match section {
-            Section::ForYou | Section::Lane(_) => &self.for_you,
+            Section::ForYou | Section::Lane(_) | Section::Work => &self.for_you,
             Section::Search(name) => self
                 .searches
                 .iter()
@@ -163,7 +196,10 @@ impl App {
     }
 
     pub fn count(&self, section: &Section) -> usize {
-        self.in_section(section).count()
+        match section {
+            Section::Work => self.work.len(),
+            _ => self.in_section(section).count(),
+        }
     }
 
     fn in_section(&self, section: &Section) -> impl Iterator<Item = &Candidate> {
@@ -172,7 +208,9 @@ impl App {
             _ => None,
         };
         let candidates = self.list(section).candidates().iter();
-        candidates.filter(move |candidate| lane.is_none_or(|lane| candidate.lane == lane))
+        let is_work = *section == Section::Work;
+        candidates
+            .filter(move |candidate| !is_work && lane.is_none_or(|lane| candidate.lane == lane))
     }
 
     /// The issues on screen, in order: by lane, best first, filter applied.
@@ -197,6 +235,29 @@ impl App {
         // By lane, then best first. Equal scores keep their order.
         matching.sort_by_key(|c| (Lane::ALL.iter().position(|lane| *lane == c.lane), -c.score));
         matching
+    }
+
+    /// Started issues on screen, when that list is open.
+    pub fn visible_work(&self) -> Vec<&Work> {
+        if self.current() != Section::Work {
+            return Vec::new();
+        }
+        let filter = self.filter.to_lowercase();
+        self.work
+            .iter()
+            .filter(|work| {
+                let text = format!("{} {}", work.key(), work.candidate.issue.title);
+                text.to_lowercase().contains(filter.trim())
+            })
+            .collect()
+    }
+
+    /// How many rows the right pane has.
+    pub fn row_count(&self) -> usize {
+        match self.current() {
+            Section::Work => self.visible_work().len(),
+            _ => self.visible().len(),
+        }
     }
 
     pub fn selected(&self) -> Option<&Candidate> {
@@ -227,7 +288,7 @@ impl App {
 
     /// Keeps the cursor on a row after issues came or went.
     pub fn clamp_cursor(&mut self) {
-        self.cursor = self.cursor.min(self.visible().len().saturating_sub(1));
+        self.cursor = self.cursor.min(self.row_count().saturating_sub(1));
     }
 
     fn remove_issues(&mut self, gone: impl Fn(&Candidate) -> bool) {
@@ -251,6 +312,14 @@ impl App {
                 None
             }
             Mode::Find(text) => self.find_key(key.code, text),
+            Mode::Confirm { action, .. } => {
+                self.mode = Mode::Browse;
+                matches!(key.code, KeyCode::Char('y' | 'Y')).then_some(action)
+            }
+            Mode::Read { title, lines, scroll } => {
+                self.read_key(key.code, title, lines, scroll);
+                None
+            }
             Mode::Help => {
                 self.mode = Mode::Browse;
                 None
@@ -310,10 +379,60 @@ impl App {
             KeyCode::Delete | KeyCode::Char('d') if self.focus == Pane::Sections => {
                 return self.remove_search();
             }
-            _ if self.focus == Pane::Issues => return self.issue_key(key),
-            _ => {}
+            _ if self.focus == Pane::Sections => {}
+            _ if self.current() == Section::Work => return self.work_key(key),
+            _ => return self.issue_key(key),
         }
         None
+    }
+
+    fn read_key(&mut self, key: KeyCode, title: String, lines: Vec<String>, scroll: usize) {
+        const PAGE: usize = 15;
+        let scroll = match key {
+            KeyCode::Down | KeyCode::Char('j') => scroll + 1,
+            KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => scroll + PAGE,
+            KeyCode::PageUp => scroll.saturating_sub(PAGE),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                self.mode = Mode::Browse;
+                return;
+            }
+            _ => scroll,
+        };
+        let scroll = scroll.min(lines.len().saturating_sub(PAGE));
+        self.mode = Mode::Read { title, lines, scroll };
+    }
+
+    /// Keys that act on the selected started issue.
+    fn work_key(&mut self, key: KeyCode) -> Option<Action> {
+        let work = *self.visible_work().get(self.cursor)?;
+        let issue_key = work.key();
+        match key {
+            KeyCode::Enter => {
+                let lines = wrap_document(&work.brief, self.width.saturating_sub(12).into());
+                self.mode = Mode::Read { title: issue_key, lines, scroll: 0 };
+                None
+            }
+            KeyCode::Char('e' | ' ') => {
+                self.toggle_details(issue_key);
+                None
+            }
+            KeyCode::Char('o') => Some(Action::Open(work.url())),
+            KeyCode::Char('b') if !self.ai => {
+                self.status = Some(String::from("AI is off; press a to turn it on first"));
+                None
+            }
+            KeyCode::Char('b') => Some(Action::WriteBrief(issue_key)),
+            KeyCode::Char('d') => {
+                self.mode = Mode::Confirm {
+                    question: format!("Stop tracking {issue_key}? Its folder stays."),
+                    action: Action::Drop(issue_key),
+                };
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Keys that act on the selected issue.
@@ -323,9 +442,19 @@ impl App {
         let repo = selected.issue.repo.clone();
         let number = selected.issue.number;
         match key {
-            KeyCode::Char('e' | ' ') | KeyCode::Enter => {
-                let is_open = self.expanded.as_ref() == Some(&issue_key);
-                self.expanded = (!is_open).then_some(issue_key);
+            KeyCode::Enter if self.busy.is_some() => {
+                self.status = Some(String::from("Still busy with the last one"));
+                None
+            }
+            KeyCode::Enter => {
+                self.mode = Mode::Confirm {
+                    question: format!("Fork {repo} and set up #{number} in {}?", self.workspace),
+                    action: Action::Start(issue_key),
+                };
+                None
+            }
+            KeyCode::Char('e' | ' ') => {
+                self.toggle_details(issue_key);
                 None
             }
             KeyCode::Char('o') => Some(Action::Open(selected.issue.url.clone())),
@@ -353,6 +482,11 @@ impl App {
         }
     }
 
+    fn toggle_details(&mut self, issue_key: String) {
+        let is_open = self.expanded.as_ref() == Some(&issue_key);
+        self.expanded = (!is_open).then_some(issue_key);
+    }
+
     fn move_by(&mut self, steps: isize) {
         match self.focus {
             Pane::Sections => self.go_to(self.section.saturating_add_signed(steps)),
@@ -371,7 +505,7 @@ impl App {
         }
         Some(match section {
             Section::Search(name) => Action::Find(name),
-            Section::ForYou | Section::Lane(_) => Action::Refresh,
+            Section::ForYou | Section::Lane(_) | Section::Work => Action::Refresh,
         })
     }
 
@@ -522,7 +656,7 @@ mod tests {
         assert_eq!(app.current(), Section::Lane(Lane::QuickWin));
         assert_eq!(app.visible().len(), 2);
         press(&mut app, "G");
-        assert_eq!(app.current(), Section::Lane(Lane::DeepDive));
+        assert_eq!(app.current(), Section::Work);
         press(&mut app, "g");
         assert_eq!(app.current(), Section::ForYou);
     }
@@ -564,7 +698,7 @@ mod tests {
         assert_eq!(app.current(), Section::Search("rust llm".into()));
 
         assert_eq!(press(&mut app, "<d"), [Action::RemoveSearch("rust llm".into())]);
-        assert_eq!(app.current(), Section::Lane(Lane::DeepDive));
+        assert_eq!(app.current(), Section::Work);
     }
 
     #[test]
@@ -577,6 +711,34 @@ mod tests {
         assert_eq!(press(&mut app, ">\n"), [Action::Begin]);
         assert!(app.ai);
         assert_eq!(press(&mut app, "a"), [Action::SwitchAi(false)]);
+    }
+
+    #[test]
+    fn starting_asks_first() {
+        let mut app = app();
+        assert_eq!(press(&mut app, "\nn"), [], "anything but y cancels");
+        assert_eq!(press(&mut app, "\ny"), [Action::Start("acme/tool#1".into())]);
+
+        app.busy = Some("cloning".into());
+        assert_eq!(press(&mut app, "\ny"), []);
+    }
+
+    #[test]
+    fn started_issues_can_be_read_and_dropped() {
+        let mut app = app();
+        app.work = vec![crate::track::samples::work("acme/tool", 5)];
+        press(&mut app, "<jjjj>");
+        assert_eq!(app.current(), Section::Work);
+        assert_eq!(app.row_count(), 1);
+
+        press(&mut app, "\n");
+        assert!(matches!(&app.mode, Mode::Read { lines, .. } if lines[0] == "# A brief"));
+        press(&mut app, "q");
+
+        assert_eq!(press(&mut app, "b"), [], "AI is off");
+        app.ai = true;
+        assert_eq!(press(&mut app, "b"), [Action::WriteBrief("acme/tool#5".into())]);
+        assert_eq!(press(&mut app, "dy"), [Action::Drop("acme/tool#5".into())]);
     }
 
     #[test]

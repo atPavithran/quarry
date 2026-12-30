@@ -13,6 +13,7 @@ use crate::ai::Review;
 use crate::config::Config;
 use crate::issues::Issue;
 use crate::rank::Candidate;
+use crate::track::Work;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS settings (
@@ -33,6 +34,10 @@ CREATE TABLE IF NOT EXISTS reviews (
     issue TEXT PRIMARY KEY,
     issue_updated_at TEXT NOT NULL,
     review TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS work (
+    issue TEXT PRIMARY KEY,
+    data TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS marks (
     repo TEXT NOT NULL COLLATE NOCASE,
@@ -119,7 +124,8 @@ impl Store {
         Ok(())
     }
 
-    /// A saved list with its reviews, without skipped issues and blocked projects.
+    /// A saved list with its reviews, without skipped issues, blocked projects
+    /// and issues you already started.
     ///
     /// `None` when it was never saved, or was saved by a version of quarry
     /// that stored it differently. Either way it can simply be fetched again.
@@ -141,9 +147,11 @@ impl Store {
         };
         let skipped = self.skipped()?;
         let blocked = self.marked(Mark::Block)?;
+        let started: HashSet<String> = self.work()?.iter().map(Work::key).collect();
         feed.candidates.retain(|candidate| {
             let issue = &candidate.issue;
             !skipped.contains(&(issue.repo.clone(), issue.number))
+                && !started.contains(&issue.key())
                 && !blocked.iter().any(|repo| repo.eq_ignore_ascii_case(&issue.repo))
         });
         for candidate in &mut feed.candidates {
@@ -198,6 +206,30 @@ impl Store {
         let mut query = self.database.prepare("SELECT repo, number FROM skipped")?;
         let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Adds an issue you started, or updates it.
+    pub fn save_work(&self, work: &Work) -> Result<()> {
+        self.database.execute(
+            "INSERT INTO work VALUES (?1, ?2) ON CONFLICT (issue) DO UPDATE SET data = ?2",
+            [work.key(), serde_json::to_string(work)?],
+        )?;
+        Ok(())
+    }
+
+    /// Issues you started, oldest first.
+    pub fn work(&self) -> Result<Vec<Work>> {
+        let mut query = self.database.prepare("SELECT data FROM work ORDER BY rowid")?;
+        let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|data| {
+            serde_json::from_str(&data?).context("could not read the list of started issues")
+        })
+        .collect()
+    }
+
+    pub fn remove_work(&self, key: &str) -> Result<()> {
+        self.database.execute("DELETE FROM work WHERE issue = ?1", [key])?;
+        Ok(())
     }
 
     pub fn mark(&self, repo: &str, mark: Mark) -> Result<()> {
@@ -288,6 +320,22 @@ mod tests {
 
         candidate.issue.updated_at = now();
         assert_eq!(saved(&candidate), None);
+    }
+
+    #[test]
+    fn started_issues_leave_the_lists() {
+        let store = Store::in_memory();
+        let work = crate::track::samples::work("a/b", 1);
+        let feed = Feed { fetched_at: now(), candidates: vec![work.candidate.clone()] };
+        store.save_feed("rust", &feed).unwrap();
+
+        store.save_work(&work).unwrap();
+        store.save_work(&work).unwrap();
+        assert_eq!(store.work().unwrap(), std::slice::from_ref(&work));
+        assert!(store.feed("rust").unwrap().unwrap().candidates.is_empty());
+
+        store.remove_work(&work.key()).unwrap();
+        assert_eq!(store.feed("rust").unwrap().unwrap().candidates.len(), 1);
     }
 
     #[test]

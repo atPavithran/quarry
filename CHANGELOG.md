@@ -10,3 +10,4 @@ Changes a user would notice, newest first.
 - Settings live in `~/.config/quarry/config.toml`: topics, minimum stars, pins and blocks.
 - Running `quarry` opens a full-screen app to browse, filter, search, skip, pin and block.
 - AI review is a choice made on the first screen. When it is off, Claude is never used.
+- Press enter on an issue (or run `quarry start owner/name#42`) to fork, clone, branch and get a brief.

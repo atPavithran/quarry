@@ -2,6 +2,7 @@
 //! background so the screen never freezes.
 
 mod app;
+mod text;
 mod ui;
 
 use std::collections::HashSet;
@@ -25,6 +26,8 @@ use crate::issues::Issue;
 use crate::rank::Candidate;
 use crate::search::Search;
 use crate::store::{FOR_YOU, Feed, Mark, Store};
+use crate::track::Work;
+use crate::workspace;
 use app::{Action, App, List, Mode, Progress};
 
 /// News from background work. `search` is `None` for "For you".
@@ -43,6 +46,11 @@ enum Message {
         progress: Progress,
     },
     ReviewsDone(Result<()>),
+    Started(Result<Box<Work>>),
+    BriefWritten {
+        key: String,
+        result: Result<String>,
+    },
 }
 
 struct Runner {
@@ -64,6 +72,7 @@ pub fn run(folder: PathBuf, config: Config, ai_choice: Option<bool>) -> Result<(
     let store = Store::open(&folder)?;
     let (sender, messages) = mpsc::channel();
     let mut app = load(&store)?;
+    app.workspace = config.workspace.clone();
     app.ai = match ai_choice {
         Some(choice) => choice,
         None => store.setting(AI_SETTING)?.as_deref() == Some("on"),
@@ -106,6 +115,7 @@ fn load(store: &Store) -> Result<App> {
     }
     let mut app = App::new(Utc::now(), for_you, searches);
     app.pins = store.marked(Mark::Pin)?.into_iter().collect();
+    app.work = store.work()?;
     Ok(app)
 }
 
@@ -118,6 +128,7 @@ impl Runner {
         let theme = ui::Theme::detect();
         loop {
             self.app.now = Utc::now();
+            self.app.width = terminal.size()?.width;
             terminal.draw(|frame| ui::render(frame, &self.app, &theme))?;
 
             // Wait briefly for a key, then see if background work has news.
@@ -152,6 +163,14 @@ impl Runner {
             Action::Skip { repo, number } => self.store.skip(&repo, number)?,
             Action::Pin(repo) => self.store.mark(&repo, Mark::Pin)?,
             Action::Block(repo) => self.store.mark(&repo, Mark::Block)?,
+            Action::Start(key) => self.start_issue(&key)?,
+            Action::WriteBrief(key) => self.write_brief(&key),
+            Action::Drop(key) => {
+                self.store.remove_work(&key)?;
+                self.app.work = self.store.work()?;
+                self.app.status = Some(format!("Stopped tracking {key}"));
+                self.reload_lists()?;
+            }
             Action::Unpin(repo) => self.store.unmark(&repo, Mark::Pin)?,
         }
         Ok(())
@@ -195,6 +214,43 @@ impl Runner {
         thread::spawn(move || {
             let result = review_all(&claude, &model, &folder, &candidates, &sender);
             let _ = sender.send(Message::ReviewsDone(result));
+        });
+    }
+
+    fn start_issue(&mut self, key: &str) -> Result<()> {
+        let candidate = self
+            .app
+            .selected()
+            .filter(|candidate| candidate.issue.key() == key)
+            .cloned()
+            .with_context(|| format!("{key} is no longer listed"))?;
+        let folder = self.config.workspace()?;
+        self.app.busy = Some(format!("setting up {key}"));
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let result = workspace::start(&candidate, &folder).map(|mut work| {
+                work.brief = workspace::basic_brief(&work);
+                Box::new(work)
+            });
+            let _ = sender.send(Message::Started(result));
+        });
+        Ok(())
+    }
+
+    fn write_brief(&mut self, key: &str) {
+        let Some(work) = self.app.work.iter().find(|work| work.key() == key).cloned() else {
+            return;
+        };
+        if self.app.busy.is_some() {
+            self.app.status = Some(String::from("Still busy with the last one"));
+            return;
+        }
+        self.app.busy = Some(format!("Claude is reading {}", work.candidate.issue.repo));
+        let (claude, sender) = (self.claude.clone(), self.sender.clone());
+        let model = self.config.brief_model.clone();
+        thread::spawn(move || {
+            let result = ai::brief(&claude, &model, &work.folder, &work.candidate);
+            let _ = sender.send(Message::BriefWritten { key: work.key(), result });
         });
     }
 
@@ -295,6 +351,38 @@ impl Runner {
                     && self.claude.is_on()
                 {
                     self.app.status = Some(format!("{error:#}"));
+                }
+            }
+            Message::Started(result) => {
+                self.app.busy = None;
+                let work = match result {
+                    Ok(work) => work,
+                    Err(error) => {
+                        self.app.status = Some(format!("{error:#}"));
+                        return Ok(());
+                    }
+                };
+                self.store.save_work(&work)?;
+                self.app.work = self.store.work()?;
+                self.reload_lists()?;
+                self.app.status = Some(format!("{} is ready in My work", work.key()));
+                if self.claude.is_on() {
+                    self.write_brief(&work.key());
+                }
+            }
+            Message::BriefWritten { key, result } => {
+                self.app.busy = None;
+                match result {
+                    Ok(brief) => {
+                        // It may have been dropped while Claude was reading.
+                        if let Some(work) = self.app.work.iter_mut().find(|w| w.key() == key) {
+                            let basics = workspace::basic_brief(work);
+                            work.brief = format!("{brief}\n\n---\n\n{basics}");
+                            self.store.save_work(work)?;
+                            self.app.status = Some(format!("The brief for {key} is ready"));
+                        }
+                    }
+                    Err(error) => self.app.status = Some(format!("{error:#}")),
                 }
             }
             Message::Progress { search, progress } => {
