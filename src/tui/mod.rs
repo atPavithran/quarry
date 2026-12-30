@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -23,6 +23,7 @@ use crate::ai::{self, Claude, Review};
 use crate::config::Config;
 use crate::discover;
 use crate::issues::Issue;
+use crate::nudge;
 use crate::rank::Candidate;
 use crate::search::Search;
 use crate::store::{FOR_YOU, Feed, Mark, Store};
@@ -47,6 +48,8 @@ enum Message {
     },
     ReviewsDone(Result<()>),
     Started(Result<Box<Work>>),
+    /// Started issues were checked; anything new is already saved.
+    Checked(Result<usize>),
     BriefWritten {
         key: String,
         result: Result<String>,
@@ -62,7 +65,12 @@ struct Runner {
     claude: Claude,
     /// Issues already sent to Claude, so a failed one is not sent again and again.
     sent_for_review: HashSet<String>,
+    /// When started issues were last checked. `None` before the first screen is done.
+    last_check: Option<Instant>,
 }
+
+/// How often started issues are checked while the app is open.
+const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// The setting that remembers the last AI choice.
 const AI_SETTING: &str = "ai";
@@ -86,6 +94,7 @@ pub fn run(folder: PathBuf, config: Config, ai_choice: Option<bool>) -> Result<(
         // Off until the choice is made.
         claude: Claude::new(false),
         sent_for_review: HashSet::new(),
+        last_check: None,
     };
     match ai_choice {
         Some(_) => runner.begin()?,
@@ -116,6 +125,7 @@ fn load(store: &Store) -> Result<App> {
     let mut app = App::new(Utc::now(), for_you, searches);
     app.pins = store.marked(Mark::Pin)?.into_iter().collect();
     app.work = store.work()?;
+    app.news = store.news()?;
     Ok(app)
 }
 
@@ -148,6 +158,9 @@ impl Runner {
                 self.receive(message)?;
             }
             self.review_current_list();
+            if self.last_check.is_some_and(|last| last.elapsed() > CHECK_EVERY) {
+                self.check_started_issues();
+            }
         }
     }
 
@@ -165,9 +178,14 @@ impl Runner {
             Action::Block(repo) => self.store.mark(&repo, Mark::Block)?,
             Action::Start(key) => self.start_issue(&key)?,
             Action::WriteBrief(key) => self.write_brief(&key),
+            Action::Seen(key) => {
+                self.store.mark_seen(&key)?;
+                self.app.news = self.store.news()?;
+            }
             Action::Drop(key) => {
                 self.store.remove_work(&key)?;
                 self.app.work = self.store.work()?;
+                self.app.news = self.store.news()?;
                 self.app.status = Some(format!("Stopped tracking {key}"));
                 self.reload_lists()?;
             }
@@ -178,6 +196,7 @@ impl Runner {
 
     fn begin(&mut self) -> Result<()> {
         self.switch_ai(self.app.ai)?;
+        self.check_started_issues();
         self.refresh_if_old()
     }
 
@@ -214,6 +233,15 @@ impl Runner {
         thread::spawn(move || {
             let result = review_all(&claude, &model, &folder, &candidates, &sender);
             let _ = sender.send(Message::ReviewsDone(result));
+        });
+    }
+
+    fn check_started_issues(&mut self) {
+        self.last_check = Some(Instant::now());
+        let (folder, sender) = (self.folder.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let result = Store::open(&folder).and_then(|store| nudge::check(&store));
+            let _ = sender.send(Message::Checked(result.map(|news| news.len())));
         });
     }
 
@@ -353,6 +381,14 @@ impl Runner {
                     self.app.status = Some(format!("{error:#}"));
                 }
             }
+            Message::Checked(result) => {
+                self.app.work = self.store.work()?;
+                self.app.news = self.store.news()?;
+                self.app.clamp_cursor();
+                if let Err(error) = result {
+                    self.app.status = Some(format!("could not check your issues: {error:#}"));
+                }
+            }
             Message::Started(result) => {
                 self.app.busy = None;
                 let work = match result {
@@ -374,13 +410,13 @@ impl Runner {
                 self.app.busy = None;
                 match result {
                     Ok(brief) => {
-                        // It may have been dropped while Claude was reading.
-                        if let Some(work) = self.app.work.iter_mut().find(|w| w.key() == key) {
+                        // Does nothing if it was dropped while Claude was reading.
+                        self.store.update_work(&key, |work| {
                             let basics = workspace::basic_brief(work);
                             work.brief = format!("{brief}\n\n---\n\n{basics}");
-                            self.store.save_work(work)?;
-                            self.app.status = Some(format!("The brief for {key} is ready"));
-                        }
+                        })?;
+                        self.app.work = self.store.work()?;
+                        self.app.status = Some(format!("The brief for {key} is ready"));
                     }
                     Err(error) => self.app.status = Some(format!("{error:#}")),
                 }

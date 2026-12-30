@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::ai::Review;
 use crate::config::Config;
 use crate::issues::Issue;
 use crate::rank::Candidate;
-use crate::track::Work;
+use crate::track::{News, Work};
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS settings (
@@ -39,6 +39,13 @@ CREATE TABLE IF NOT EXISTS work (
     issue TEXT PRIMARY KEY,
     data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS news (
+    id TEXT PRIMARY KEY,
+    issue TEXT NOT NULL,
+    text TEXT NOT NULL,
+    found_at TEXT NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS marks (
     repo TEXT NOT NULL COLLATE NOCASE,
     mark TEXT NOT NULL,
@@ -58,6 +65,15 @@ pub struct Store {
 pub struct Feed {
     pub fetched_at: DateTime<Utc>,
     pub candidates: Vec<Candidate>,
+}
+
+/// News that was saved earlier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedNews {
+    pub issue: String,
+    pub text: String,
+    pub found_at: DateTime<Utc>,
+    pub seen: bool,
 }
 
 /// A lasting choice about a project.
@@ -217,6 +233,54 @@ impl Store {
         Ok(())
     }
 
+    /// Changes one started issue, if it is still there. The app and the
+    /// background check may both do this, so it reads and writes in one go.
+    pub fn update_work(&self, key: &str, change: impl FnOnce(&mut Work)) -> Result<()> {
+        let transaction =
+            Transaction::new_unchecked(&self.database, TransactionBehavior::Immediate)?;
+        if let Some(mut work) = self.work()?.into_iter().find(|work| work.key() == key) {
+            change(&mut work);
+            self.save_work(&work)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Saves news and returns only what was not known before.
+    pub fn add_news(&self, news: Vec<News>, now: DateTime<Utc>) -> Result<Vec<News>> {
+        let mut fresh = Vec::new();
+        for item in news {
+            let added = self.database.execute(
+                "INSERT OR IGNORE INTO news (id, issue, text, found_at) VALUES (?1, ?2, ?3, ?4)",
+                [&item.id, &item.issue, &item.text, &now.to_rfc3339()],
+            )?;
+            if added > 0 {
+                fresh.push(item);
+            }
+        }
+        Ok(fresh)
+    }
+
+    /// All news, newest first.
+    pub fn news(&self) -> Result<Vec<SavedNews>> {
+        let mut query = self.database.prepare(
+            "SELECT issue, text, found_at, seen FROM news ORDER BY found_at DESC, rowid",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get(3)?))
+        })?;
+        rows.map(|row| {
+            let (issue, text, found_at, seen) = row?;
+            Ok(SavedNews { issue, text, found_at: found_at.parse()?, seen })
+        })
+        .collect()
+    }
+
+    pub fn mark_seen(&self, issue: &str) -> Result<()> {
+        self.database.execute("UPDATE news SET seen = 1 WHERE issue = ?1", [issue])?;
+        Ok(())
+    }
+
     /// Issues you started, oldest first.
     pub fn work(&self) -> Result<Vec<Work>> {
         let mut query = self.database.prepare("SELECT data FROM work ORDER BY rowid")?;
@@ -229,6 +293,7 @@ impl Store {
 
     pub fn remove_work(&self, key: &str) -> Result<()> {
         self.database.execute("DELETE FROM work WHERE issue = ?1", [key])?;
+        self.database.execute("DELETE FROM news WHERE issue = ?1", [key])?;
         Ok(())
     }
 
@@ -336,6 +401,33 @@ mod tests {
 
         store.remove_work(&work.key()).unwrap();
         assert_eq!(store.feed("rust").unwrap().unwrap().candidates.len(), 1);
+    }
+
+    #[test]
+    fn news_is_fresh_only_once() {
+        let store = Store::in_memory();
+        let news = || vec![News { id: "1".into(), issue: "a/b#1".into(), text: "merged".into() }];
+        assert_eq!(store.add_news(news(), now()).unwrap(), news());
+        assert_eq!(store.add_news(news(), now()).unwrap(), []);
+
+        assert!(!store.news().unwrap()[0].seen);
+        store.mark_seen("a/b#1").unwrap();
+        assert!(store.news().unwrap()[0].seen);
+    }
+
+    #[test]
+    fn updating_keeps_other_changes_and_ignores_dropped_work() {
+        let store = Store::in_memory();
+        let work = crate::track::samples::work("a/b", 1);
+        store.save_work(&work).unwrap();
+        store.update_work("a/b#1", |work| work.pull_request = Some(3)).unwrap();
+        store.update_work("a/b#1", |work| work.brief = "new".into()).unwrap();
+        let saved = store.work().unwrap().remove(0);
+        assert_eq!((saved.pull_request, saved.brief.as_str()), (Some(3), "new"));
+
+        store.remove_work("a/b#1").unwrap();
+        store.update_work("a/b#1", |work| work.pull_request = None).unwrap();
+        assert!(store.work().unwrap().is_empty());
     }
 
     #[test]

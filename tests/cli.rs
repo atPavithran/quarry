@@ -54,6 +54,7 @@ fn fake_github() -> String {
 *search/repositories*) echo '{{"items":[{{"full_name":"acme/tool"}}]}}'; exit ;;
 esac
 case "$(cat)" in
+*headRefName*) cat {data}/snapshot.json ;;
 *pullRequests\(*) cat {data}/project.json ;;
 *'issue(number'*) cat {data}/issue.json ;;
 *) cat {data}/issues.json ;;
@@ -166,6 +167,25 @@ fn starting_an_issue_prepares_a_branch() {
 
     let again = sandbox.run(&["start", "acme/tool#1"]);
     assert!(again.status.success(), "starting twice is fine: {}", stderr(&again));
+}
+
+#[test]
+fn news_about_a_started_issue_is_told_once() {
+    let sandbox = with_git_projects(
+        Sandbox::new("check")
+            .with_program("gh", &fake_github())
+            .with_program("notify-send", "echo \"$*\" >> \"$(dirname \"$0\")/notifications\""),
+    );
+    assert!(stdout(&sandbox.run(&["check"])).contains("Nothing new"));
+    assert!(sandbox.run(&["start", "acme/tool#1"]).status.success());
+
+    let first = stdout(&sandbox.run(&["check"]));
+    assert!(first.contains("acme/tool#1: ann asked for changes"), "{first}");
+    let second = stdout(&sandbox.run(&["check"]));
+    assert!(second.contains("Nothing new"), "{second}");
+
+    let notifications = fs::read_to_string(sandbox.0.join("notifications")).unwrap();
+    assert_eq!(notifications.lines().count(), 1, "{notifications}");
 }
 
 #[test]

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check on issues started with quarry, every 30 minutes
+
+[Timer]
+OnStartupSec=5min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target
