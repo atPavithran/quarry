@@ -1,8 +1,7 @@
 //! Talks to GitHub through the `gh` command, which already has your login.
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -13,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::issues::{Comment, Issue, Project};
+use crate::process;
 
 const PROJECT_QUERY: &str = "
 query($owner: String!, $name: String!) {
@@ -114,22 +114,11 @@ fn is_temporary(message: &str) -> bool {
         .any(|sign| message.contains(sign))
 }
 
-/// Runs `gh`. Arguments are passed as a list, so text from GitHub can never
-/// be read as a shell command.
+/// Runs `gh` and returns what it printed.
 fn gh(arguments: &[&str], input: Option<&str>) -> Result<String> {
-    let mut child = Command::new("gh")
-        .args(arguments)
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("could not run gh; install it from https://cli.github.com")?;
-
-    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(input.as_bytes()).context("could not send the request to gh")?;
-    }
-    let output = child.wait_with_output().context("gh stopped unexpectedly")?;
+    let mut command = Command::new("gh");
+    command.args(arguments).env("GH_PROMPT_DISABLED", "1");
+    let output = process::run(&mut command, input)?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr);
         let message = message.trim();

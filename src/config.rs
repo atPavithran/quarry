@@ -19,6 +19,8 @@ pub struct Config {
     pub pins: Vec<String>,
     /// Projects to never show.
     pub blocks: Vec<String>,
+    /// The Claude model that reviews issues, when AI is on.
+    pub review_model: String,
 }
 
 impl Default for Config {
@@ -38,6 +40,7 @@ impl Default for Config {
             min_stars: 1_000,
             pins: Vec::new(),
             blocks: Vec::new(),
+            review_model: String::from("haiku"),
         }
     }
 }

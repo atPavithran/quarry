@@ -4,27 +4,45 @@
 mod app;
 mod ui;
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
+use crate::ai::{self, Claude, Review};
 use crate::config::Config;
 use crate::discover;
+use crate::issues::Issue;
+use crate::rank::Candidate;
 use crate::search::Search;
 use crate::store::{FOR_YOU, Feed, Mark, Store};
-use app::{Action, App, List, Progress};
+use app::{Action, App, List, Mode, Progress};
 
 /// News from background work. `search` is `None` for "For you".
 enum Message {
-    Progress { search: Option<String>, progress: Progress },
-    Found { search: Option<String>, result: Result<Feed> },
+    Progress {
+        search: Option<String>,
+        progress: Progress,
+    },
+    Found {
+        search: Option<String>,
+        result: Result<Feed>,
+    },
+    /// One batch of reviews.
+    Reviewed {
+        reviews: Vec<(Issue, Review)>,
+        progress: Progress,
+    },
+    ReviewsDone(Result<()>),
 }
 
 struct Runner {
@@ -33,13 +51,37 @@ struct Runner {
     folder: PathBuf,
     config: Config,
     sender: Sender<Message>,
+    claude: Claude,
+    /// Issues already sent to Claude, so a failed one is not sent again and again.
+    sent_for_review: HashSet<String>,
 }
 
-pub fn run(folder: PathBuf, config: Config) -> Result<()> {
+/// The setting that remembers the last AI choice.
+const AI_SETTING: &str = "ai";
+
+/// Opens the app. `ai_choice` skips the question on the first screen.
+pub fn run(folder: PathBuf, config: Config, ai_choice: Option<bool>) -> Result<()> {
     let store = Store::open(&folder)?;
     let (sender, messages) = mpsc::channel();
-    let mut runner = Runner { app: load(&store)?, store, folder, config, sender };
-    runner.refresh_if_old()?;
+    let mut app = load(&store)?;
+    app.ai = match ai_choice {
+        Some(choice) => choice,
+        None => store.setting(AI_SETTING)?.as_deref() == Some("on"),
+    };
+    let mut runner = Runner {
+        app,
+        store,
+        folder,
+        config,
+        sender,
+        // Off until the choice is made.
+        claude: Claude::new(false),
+        sent_for_review: HashSet::new(),
+    };
+    match ai_choice {
+        Some(_) => runner.begin()?,
+        None => runner.app.mode = Mode::Startup,
+    }
 
     let mut terminal = ratatui::try_init().context("could not start the full-screen view")?;
     // Restores the terminal however we leave, including on an error.
@@ -94,12 +136,15 @@ impl Runner {
             while let Ok(message) = messages.try_recv() {
                 self.receive(message)?;
             }
+            self.review_current_list();
         }
     }
 
     fn perform(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Quit => {}
+            Action::Begin => self.begin()?,
+            Action::SwitchAi(on) => self.switch_ai(on)?,
             Action::Refresh => self.start_refresh()?,
             Action::Find(words) => self.start_search(words)?,
             Action::RemoveSearch(name) => self.store.remove_feed(&name)?,
@@ -110,6 +155,47 @@ impl Runner {
             Action::Unpin(repo) => self.store.unmark(&repo, Mark::Pin)?,
         }
         Ok(())
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        self.switch_ai(self.app.ai)?;
+        self.refresh_if_old()
+    }
+
+    fn switch_ai(&mut self, on: bool) -> Result<()> {
+        self.claude.switch(on);
+        if on {
+            // Try again what was left when it was switched off, or failed.
+            self.sent_for_review.clear();
+        }
+        self.store.set_setting(AI_SETTING, if on { "on" } else { "off" })
+    }
+
+    /// Sends the current list's unreviewed issues to Claude, if AI is on.
+    fn review_current_list(&mut self) {
+        let list = self.app.list(&self.app.current());
+        if !self.claude.is_on() || self.app.reviewing.is_some() || list.loading.is_some() {
+            return;
+        }
+        let candidates: Vec<Candidate> = list
+            .feed
+            .iter()
+            .flat_map(|feed| &feed.candidates)
+            .filter(|c| c.review.is_none() && !self.sent_for_review.contains(&c.issue.key()))
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        self.sent_for_review.extend(candidates.iter().map(|c| c.issue.key()));
+        self.app.reviewing = Some(Progress { done: 0, total: candidates.len() });
+
+        let (claude, sender) = (self.claude.clone(), self.sender.clone());
+        let (folder, model) = (self.folder.clone(), self.config.review_model.clone());
+        thread::spawn(move || {
+            let result = review_all(&claude, &model, &folder, &candidates, &sender);
+            let _ = sender.send(Message::ReviewsDone(result));
+        });
     }
 
     fn refresh_if_old(&mut self) -> Result<()> {
@@ -177,8 +263,40 @@ impl Runner {
         });
     }
 
+    /// Reads all lists again, keeping the cursor on the same issue even if
+    /// a review moved it to another lane.
+    fn reload_lists(&mut self) -> Result<()> {
+        let selected = self.app.selected().map(|candidate| candidate.issue.key());
+        self.app.for_you.feed = self.store.feed(FOR_YOU)?;
+        for (name, list) in &mut self.app.searches {
+            list.feed = self.store.feed(name)?;
+        }
+        let position = self.app.visible().iter().position(|c| Some(c.issue.key()) == selected);
+        if let Some(position) = position {
+            self.app.cursor = position;
+        }
+        self.app.clamp_cursor();
+        Ok(())
+    }
+
     fn receive(&mut self, message: Message) -> Result<()> {
         match message {
+            Message::Reviewed { reviews, progress } => {
+                for (issue, review) in &reviews {
+                    self.store.save_review(issue, review)?;
+                }
+                self.app.reviewing = Some(progress);
+                self.reload_lists()?;
+            }
+            Message::ReviewsDone(result) => {
+                self.app.reviewing = None;
+                // Being switched off halfway is not a problem to report.
+                if let Err(error) = result
+                    && self.claude.is_on()
+                {
+                    self.app.status = Some(format!("{error:#}"));
+                }
+            }
             Message::Progress { search, progress } => {
                 if let Some(list) = self.app.list_mut(search.as_deref()) {
                     list.loading = Some(progress);
@@ -207,6 +325,47 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+/// Reviews issues a few batches at a time, sending each batch as soon as it
+/// is ready. After a failure no new batch is started.
+fn review_all(
+    claude: &Claude,
+    model: &str,
+    folder: &Path,
+    candidates: &[Candidate],
+    sender: &Sender<Message>,
+) -> Result<()> {
+    const AT_ONCE: usize = 3;
+    let batches = Mutex::new(candidates.chunks(ai::BATCH));
+    let next_batch = || batches.lock().ok().and_then(|mut batches| batches.next());
+    let done = AtomicUsize::new(0);
+
+    let work = || -> Result<()> {
+        while let Some(batch) = next_batch() {
+            let result = ai::review(claude, model, folder, batch);
+            if result.is_err() {
+                while next_batch().is_some() {}
+            }
+            let reviews = result?
+                .into_iter()
+                .filter_map(|(key, review)| {
+                    let candidate = batch.iter().find(|c| c.issue.key() == key)?;
+                    Some((candidate.issue.clone(), review))
+                })
+                .collect();
+            let done = done.fetch_add(batch.len(), Ordering::SeqCst) + batch.len();
+            let progress = Progress { done, total: candidates.len() };
+            let _ = sender.send(Message::Reviewed { reviews, progress });
+        }
+        Ok(())
+    };
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..AT_ONCE).map(|_| scope.spawn(work)).collect();
+        workers.into_iter().try_for_each(|worker| {
+            worker.join().unwrap_or_else(|_| Err(anyhow!("a review stopped unexpectedly")))
+        })
+    })
 }
 
 fn open_in_browser(url: &str) -> Result<()> {

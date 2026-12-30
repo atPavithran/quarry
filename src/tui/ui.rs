@@ -109,8 +109,10 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
     frame.render_widget(Paragraph::new(issue_lines(app, theme, right)), right);
     frame.render_widget(hint_line(app, theme).centered(), hints);
 
-    if app.mode == Mode::Help {
-        render_help(frame, theme);
+    match app.mode {
+        Mode::Help => render_help(frame, theme),
+        Mode::Startup => render_startup(frame, app, theme),
+        _ => {}
     }
 }
 
@@ -127,10 +129,20 @@ fn header_line(app: &App, theme: &Theme, width: u16) -> Line<'static> {
         Some(feed) => format!("updated {}", age(app.now - feed.fetched_at)),
         None => String::from("nothing saved yet"),
     };
-    let right = format!("{} for you", plural(app.count(&Section::ForYou), "issue"));
+    let ai = match (app.ai, app.reviewing) {
+        (_, Some(progress)) => format!("AI reviewing {}/{}", progress.done, progress.total),
+        (true, None) => String::from("AI on"),
+        (false, None) => String::from("AI off"),
+    };
+    let count = plural(app.count(&Section::ForYou), "issue");
     spread(
         vec![Span::raw("  "), Span::styled(left, theme.dim)],
-        vec![Span::styled(right, theme.ink), Span::raw("  ")],
+        vec![
+            Span::styled(ai, theme.dim),
+            Span::styled(" │ ", theme.faint),
+            Span::styled(format!("{count} for you"), theme.ink),
+            Span::raw("  "),
+        ],
         width,
     )
 }
@@ -317,9 +329,17 @@ fn details(app: &App, candidate: &Candidate, theme: &Theme, width: u16) -> Vec<L
 
     let mut rows = vec![
         ("Issue", wrap(&format!("{}  {}", issue.key(), issue.title), room)),
-        ("Status", vec![format!("{} · {}", candidate.size.name(), candidate.claim.name())]),
+        ("Status", vec![status_summary(candidate)]),
         ("Project", wrap(&project_summary(candidate), room)),
     ];
+    if let Some(review) = &candidate.review {
+        rows.push(("Asks", wrap(&review.asks, room)));
+        rows.push(("Learn", wrap(&review.learn, room)));
+        rows.push(("Risks", wrap(&review.risks, room)));
+        if review.ask_first {
+            rows.push(("First", vec![String::from("agree on the approach with a maintainer")]));
+        }
+    }
     if !issue.labels.is_empty() {
         rows.push(("Labels", wrap(&issue.labels.join(", "), room)));
     }
@@ -359,6 +379,14 @@ fn details(app: &App, candidate: &Candidate, theme: &Theme, width: u16) -> Vec<L
     lines
 }
 
+fn status_summary(candidate: &Candidate) -> String {
+    let review = match &candidate.review {
+        Some(review) => format!("clarity {}/5", review.clarity),
+        None => String::from("not AI-reviewed"),
+    };
+    format!("{} · {} · {review}", candidate.size.name(), candidate.claim.name())
+}
+
 fn project_summary(candidate: &Candidate) -> String {
     let project = &candidate.project;
     let mut summary = format!("{} stars · {}", thousands(project.stars), project.merge_summary());
@@ -381,7 +409,7 @@ fn hint_line(app: &App, theme: &Theme) -> Line<'static> {
     Line::styled(hints, theme.dim)
 }
 
-const HELP: [(&str, &str); 13] = [
+const HELP: [(&str, &str); 14] = [
     ("↑ ↓ ← →", "move around (or h j k l)"),
     ("enter, e", "show or hide details"),
     ("/", "filter the listed issues"),
@@ -392,10 +420,44 @@ const HELP: [(&str, &str); 13] = [
     ("p", "pin the project: always check it"),
     ("x", "block the project: never show it"),
     ("r", "look for new issues"),
+    ("a", "turn AI review on or off"),
     ("d", "remove a search (in the left pane)"),
     ("q", "quit"),
     ("", ""),
 ];
+
+fn render_startup(frame: &mut Frame, app: &App, theme: &Theme) {
+    let choice = |name: &'static str, is_chosen: bool| {
+        let bold = theme.ink.add_modifier(Modifier::BOLD);
+        if is_chosen {
+            Span::styled(format!(" ❯ {name} "), bold.patch(theme.selected))
+        } else {
+            Span::styled(format!("   {name} "), theme.dim)
+        }
+    };
+    let explain = |name: &'static str, text: &'static str| {
+        Line::from(vec![
+            Span::styled(format!("  {name:<5}"), theme.ink),
+            Span::styled(text, theme.dim),
+        ])
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  AI review   ", theme.ink),
+            choice("On", app.ai),
+            Span::raw("  "),
+            choice("Off", !app.ai),
+        ]),
+        Line::default(),
+        explain("On", "Claude rates size and clarity, and"),
+        explain("", "explains each issue. Uses your Claude usage."),
+        explain("Off", "GitHub data and simple rules only."),
+        explain("", "Claude is never used."),
+        Line::default(),
+        Line::styled("  ←/→ change  |  enter continue  |  q quit", theme.dim),
+    ];
+    dialog(frame, "quarry", lines, 56, theme);
+}
 
 fn render_help(frame: &mut Frame, theme: &Theme) {
     let lines: Vec<Line> = HELP
@@ -553,6 +615,26 @@ mod tests {
     fn help() {
         let mut app = app();
         press(&mut app, "?");
+        insta::assert_snapshot!(draw(&app, 100, 24));
+    }
+
+    #[test]
+    fn the_startup_choice() {
+        let mut app = app();
+        app.mode = Mode::Startup;
+        insta::assert_snapshot!(draw(&app, 100, 24));
+    }
+
+    #[test]
+    fn a_reviewed_issue() {
+        let mut app = app();
+        app.ai = true;
+        if let Some(feed) = &mut app.for_you.feed {
+            let mut review = crate::ai::samples::review(crate::rank::Size::Small);
+            review.ask_first = true;
+            feed.candidates[1].apply_review(review);
+        }
+        press(&mut app, "\n");
         insta::assert_snapshot!(draw(&app, 100, 24));
     }
 

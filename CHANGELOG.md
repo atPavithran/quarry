@@ -9,3 +9,4 @@ Changes a user would notice, newest first.
 - `quarry refresh` collects suggestions from AI projects and developer tools; `quarry list` shows them.
 - Settings live in `~/.config/quarry/config.toml`: topics, minimum stars, pins and blocks.
 - Running `quarry` opens a full-screen app to browse, filter, search, skip, pin and block.
+- AI review is a choice made on the first screen. When it is off, Claude is never used.
