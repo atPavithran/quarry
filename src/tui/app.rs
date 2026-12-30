@@ -4,16 +4,19 @@
 //! press changes the state and may return an `Action` for `mod.rs` to carry
 //! out, which makes all of this testable with plain values.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::rank::{Candidate, Claim, Lane};
 use crate::store::{Feed, SavedNews};
-use crate::track::Work;
+use crate::track::{Changes, Step, Work};
 
 use super::text::wrap_document;
+
+/// Shown while GitHub is asked for news.
+pub const CHECKING: &str = "Asking GitHub";
 
 /// A row of the left pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,14 +49,25 @@ pub enum Mode {
     Confirm {
         question: String,
         action: Action,
+        /// What to show afterwards.
+        back: Box<Mode>,
     },
-    /// Reading a brief.
+    /// One issue from My work, by its key.
+    Page(String),
+    /// Reading a brief or handoff of the issue with this key.
     Read {
-        title: String,
+        key: String,
+        what: Reading,
         lines: Vec<String>,
         scroll: usize,
     },
     Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    Brief,
+    Handoff,
 }
 
 /// Something `mod.rs` has to do, because it reaches outside the app.
@@ -84,6 +98,16 @@ pub enum Action {
     SetUp(String),
     /// Have Claude write the full brief.
     WriteBrief(String),
+    /// Look at the issue's folder and mark its news as read.
+    Inspect(String),
+    /// Write the handoff and show it.
+    HandOff(String),
+    /// Open Claude Code with the handoff.
+    OpenClaude(String),
+    /// Open a terminal in the issue's folder.
+    OpenShell(String),
+    /// Ask GitHub what is new in My work.
+    Check,
     /// The news about this issue has been read.
     Seen(String),
     /// Stop tracking an issue. Its folder stays.
@@ -114,6 +138,8 @@ pub struct App {
     pub work: Vec<Work>,
     /// What happened to started issues, newest first.
     pub news: Vec<SavedNews>,
+    /// What was found in the folders of opened issues.
+    pub changes: BTreeMap<String, Changes>,
     pub pins: BTreeSet<String>,
     /// Where projects are cloned, for showing.
     pub workspace: String,
@@ -158,6 +184,7 @@ impl App {
             searches,
             work: Vec::new(),
             news: Vec::new(),
+            changes: BTreeMap::new(),
             pins: BTreeSet::new(),
             workspace: String::new(),
             busy: None,
@@ -348,13 +375,13 @@ impl App {
                 let text = self.typed(key.code, text, Mode::Add)?;
                 (!text.trim().is_empty()).then_some(Action::Add(text))
             }
-            Mode::Confirm { action, .. } => {
-                self.mode = Mode::Browse;
+            Mode::Confirm { action, back, .. } => {
+                self.mode = *back;
                 matches!(key.code, KeyCode::Char('y' | 'Y')).then_some(action)
             }
-            Mode::Read { title, lines, scroll } => {
-                self.read_key(key.code, title, lines, scroll);
-                None
+            Mode::Page(issue_key) => self.page_key(key.code, &issue_key),
+            Mode::Read { key: issue_key, what, lines, scroll } => {
+                self.read_key(key.code, issue_key, what, lines, scroll)
             }
             Mode::Help => {
                 self.mode = Mode::Browse;
@@ -423,7 +450,20 @@ impl App {
         None
     }
 
-    fn read_key(&mut self, key: KeyCode, title: String, lines: Vec<String>, scroll: usize) {
+    /// Opens a long text of the issue with this key.
+    pub fn read(&mut self, key: String, what: Reading, text: &str) {
+        let lines = wrap_document(text, self.width.saturating_sub(12).into());
+        self.mode = Mode::Read { key, what, lines, scroll: 0 };
+    }
+
+    fn read_key(
+        &mut self,
+        key: KeyCode,
+        issue_key: String,
+        what: Reading,
+        lines: Vec<String>,
+        scroll: usize,
+    ) -> Option<Action> {
         const PAGE: usize = 15;
         let scroll = match key {
             KeyCode::Down | KeyCode::Char('j') => scroll + 1,
@@ -431,61 +471,111 @@ impl App {
             KeyCode::PageDown | KeyCode::Char(' ') => scroll + PAGE,
             KeyCode::PageUp => scroll.saturating_sub(PAGE),
             KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::Enter if what == Reading::Handoff => {
+                self.mode = Mode::Page(issue_key.clone());
+                return Some(Action::OpenClaude(issue_key));
+            }
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
-                self.mode = Mode::Browse;
-                return;
+                self.mode = Mode::Page(issue_key);
+                return None;
+            }
+            KeyCode::Char('o') => {
+                return self.find_work(&issue_key).map(|work| Action::Open(work.url()));
             }
             _ => scroll,
         };
         let scroll = scroll.min(lines.len().saturating_sub(PAGE));
-        self.mode = Mode::Read { title, lines, scroll };
+        self.mode = Mode::Read { key: issue_key, what, lines, scroll };
+        None
     }
 
-    /// Keys that act on the selected started issue.
+    pub fn find_work(&self, key: &str) -> Option<&Work> {
+        self.work.iter().find(|work| work.key() == key)
+    }
+
+    /// Keys in the list of My work.
     fn work_key(&mut self, key: KeyCode) -> Option<Action> {
-        let work = *self.visible_work().get(self.cursor)?;
-        let issue_key = work.key();
+        let issue_key = self.visible_work().get(self.cursor)?.key();
         match key {
-            KeyCode::Enter if !work.is_set_up() => {
-                let repo = &work.candidate.issue.repo;
-                let warning = match work.candidate.claim {
-                    Claim::Taken => " Someone seems to be working on it already.",
-                    _ => "",
-                };
-                let question = format!(
-                    "Fork {repo} and set up #{} in {}?{warning}",
-                    work.candidate.issue.number, self.workspace
-                );
-                self.ask_unless_busy(question, Action::SetUp(issue_key));
-                None
-            }
-            KeyCode::Char('b') if !work.is_set_up() => {
-                self.status = Some(String::from("Press enter to set it up first"));
-                None
-            }
             KeyCode::Enter => {
-                let lines = wrap_document(&work.brief, self.width.saturating_sub(12).into());
-                self.mode = Mode::Read { title: issue_key, lines, scroll: 0 };
-                None
+                self.mode = Mode::Page(issue_key.clone());
+                Some(Action::Inspect(issue_key))
             }
             KeyCode::Char('e' | ' ') => {
                 self.toggle_details(issue_key.clone());
                 self.expanded.is_some().then_some(Action::Seen(issue_key))
             }
-            KeyCode::Char('o') => Some(Action::Open(work.url())),
-            KeyCode::Char('b') if !self.ai => {
-                self.status = Some(String::from("AI is off; press a to turn it on first"));
+            _ => self.act_on_work(key, &issue_key),
+        }
+    }
+
+    /// Keys on the page of one issue.
+    fn page_key(&mut self, key: KeyCode, issue_key: &str) -> Option<Action> {
+        match key {
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('q' | 'h') => {
+                self.mode = Mode::Browse;
                 None
             }
-            KeyCode::Char('b') => Some(Action::WriteBrief(issue_key)),
+            KeyCode::Char('r') => {
+                self.status = Some(String::from(CHECKING));
+                Some(Action::Check)
+            }
+            KeyCode::Enter => match self.find_work(issue_key)?.next_step() {
+                Step::SetUp => self.ask_to_set_up(issue_key),
+                Step::HandOff => Some(Action::HandOff(issue_key.to_string())),
+                Step::Wait => None,
+            },
+            _ => self.act_on_work(key, issue_key),
+        }
+    }
+
+    fn ask_to_set_up(&mut self, issue_key: &str) -> Option<Action> {
+        let candidate = &self.find_work(issue_key)?.candidate;
+        let warning = match candidate.claim {
+            Claim::Taken => " Someone seems to be working on it already.",
+            _ => "",
+        };
+        let question = format!(
+            "Fork {} and set up #{} in {}?{warning}",
+            candidate.issue.repo, candidate.issue.number, self.workspace
+        );
+        self.ask_unless_busy(question, Action::SetUp(issue_key.to_string()));
+        None
+    }
+
+    /// Keys that do the same in the list and on the page.
+    fn act_on_work(&mut self, key: KeyCode, issue_key: &str) -> Option<Action> {
+        let work = self.find_work(issue_key)?;
+        let is_set_up = work.is_set_up();
+        let issue_key = issue_key.to_string();
+        match key {
+            KeyCode::Char('o') => Some(Action::Open(work.url())),
+            KeyCode::Char('i') => Some(Action::Open(work.candidate.issue.url.clone())),
             KeyCode::Char('d') => {
-                let folder = if work.is_set_up() { " Its folder stays." } else { "" };
+                let folder = if is_set_up { " Its folder stays." } else { "" };
                 self.mode = Mode::Confirm {
                     question: format!("Remove {issue_key} from My work?{folder}"),
                     action: Action::Drop(issue_key),
+                    back: Box::new(Mode::Browse),
                 };
                 None
             }
+            KeyCode::Char('c' | 'v' | 't' | 'b') if !is_set_up => {
+                self.status = Some(String::from("Press enter to set it up first"));
+                None
+            }
+            KeyCode::Char('c') => Some(Action::HandOff(issue_key)),
+            KeyCode::Char('t') => Some(Action::OpenShell(issue_key)),
+            KeyCode::Char('v') => {
+                let brief = work.brief.clone();
+                self.read(issue_key, Reading::Brief, &brief);
+                None
+            }
+            KeyCode::Char('b') if !self.ai => {
+                self.status = Some(String::from("AI is off; press a in a list to turn it on"));
+                None
+            }
+            KeyCode::Char('b') => Some(Action::WriteBrief(issue_key)),
             _ => None,
         }
     }
@@ -535,7 +625,8 @@ impl App {
         if self.busy.is_some() {
             self.status = Some(String::from("Still busy with the last one"));
         } else {
-            self.mode = Mode::Confirm { question, action };
+            let back = Box::new(self.mode.clone());
+            self.mode = Mode::Confirm { question, action, back };
         }
     }
 
@@ -795,15 +886,44 @@ mod tests {
 
         assert_eq!(press(&mut app, "e"), [Action::Seen("acme/tool#5".into())]);
         assert_eq!(press(&mut app, "e"), []);
-
-        press(&mut app, "\n");
-        assert!(matches!(&app.mode, Mode::Read { lines, .. } if lines[0] == "# A brief"));
-        press(&mut app, "q");
-
         assert_eq!(press(&mut app, "b"), [], "AI is off");
         app.ai = true;
         assert_eq!(press(&mut app, "b"), [Action::WriteBrief("acme/tool#5".into())]);
         assert_eq!(press(&mut app, "dy"), [Action::Drop("acme/tool#5".into())]);
+    }
+
+    #[test]
+    fn a_page_leads_to_the_brief_and_the_handoff() {
+        let key = || String::from("acme/tool#5");
+        let mut app = app();
+        app.work = vec![crate::track::samples::work("acme/tool", 5)];
+        app.show_work(&key());
+
+        assert_eq!(press(&mut app, "\n"), [Action::Inspect(key())]);
+        press(&mut app, "v");
+        assert!(matches!(&app.mode, Mode::Read { lines, .. } if lines[0] == "# A brief"));
+        assert_eq!(press(&mut app, "\n"), [], "enter closes a brief");
+        assert_eq!(app.mode, Mode::Page(key()));
+
+        assert_eq!(press(&mut app, "\n"), [Action::HandOff(key())]);
+        app.read(key(), Reading::Handoff, "# Handoff");
+        assert_eq!(press(&mut app, "\n"), [Action::OpenClaude(key())]);
+        assert_eq!(press(&mut app, "t"), [Action::OpenShell(key())]);
+
+        press(&mut app, "dn");
+        assert_eq!(app.mode, Mode::Browse);
+    }
+
+    #[test]
+    fn the_issue_can_be_opened_even_with_a_pull_request() {
+        let mut app = app();
+        let mut work = crate::track::samples::work("acme/tool", 5);
+        work.pull_request = Some(9);
+        app.work = vec![work];
+        app.show_work("acme/tool#5");
+        let opened = press(&mut app, "oi");
+        let link = |path: &str| Action::Open(format!("https://github.com/acme/tool/{path}"));
+        assert_eq!(opened, [link("pull/9"), link("issues/5")]);
     }
 
     #[test]
@@ -818,6 +938,9 @@ mod tests {
         app.show_work("acme/tool#5");
         assert_eq!(app.cursor, 0, "issues that are not started come first");
         assert_eq!(press(&mut app, "b"), [], "there is no code to read yet");
+        assert_eq!(press(&mut app, "\n"), [Action::Inspect("acme/tool#5".into())]);
+        assert_eq!(press(&mut app, "\nn"), []);
+        assert_eq!(app.mode, Mode::Page("acme/tool#5".into()), "back to the page");
         assert_eq!(press(&mut app, "\ny"), [Action::SetUp("acme/tool#5".into())]);
     }
 

@@ -66,6 +66,14 @@ impl Work {
         self.candidate.issue.key()
     }
 
+    pub fn next_step(&self) -> Step {
+        match self.stage {
+            Stage::Saved => Step::SetUp,
+            Stage::Started => Step::HandOff,
+            Stage::InReview | Stage::Merged => Step::Wait,
+        }
+    }
+
     /// The pull request once there is one, otherwise the issue.
     pub fn url(&self) -> String {
         match self.pull_request {
@@ -75,6 +83,23 @@ impl Work {
             None => self.candidate.issue.url.clone(),
         }
     }
+}
+
+/// What is in an issue's folder, compared with the project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// Your commits, newest first.
+    pub commits: Vec<String>,
+    /// Files that are changed but not committed.
+    pub files: Vec<String>,
+}
+
+/// What to do next, which is what enter does on the issue's page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    SetUp,
+    HandOff,
+    Wait,
 }
 
 /// What GitHub says about a started issue right now.

@@ -5,15 +5,16 @@
 //! `NO_COLOR` turns the colours off.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, List, Mode, Pane, Section};
+use super::app::{App, List, Mode, Pane, Reading, Section};
 use super::text::{fit, wrap};
 use crate::rank::{Candidate, Lane};
+use crate::track::{Changes, Stage, Step, Work};
 
 const LEFT_WIDTH: u16 = 26;
 
@@ -111,9 +112,15 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
     frame.render_widget(hint_line(app, theme).centered(), hints);
 
     match &app.mode {
-        Mode::Confirm { question, .. } => render_confirm(frame, question, theme),
-        Mode::Read { title, lines, scroll } => {
-            render_reader(frame, title, lines, *scroll, theme);
+        Mode::Confirm { question, back, .. } => {
+            if let Mode::Page(key) = back.as_ref() {
+                render_page(frame, app, key, theme);
+            }
+            render_confirm(frame, question, theme);
+        }
+        Mode::Page(key) => render_page(frame, app, key, theme),
+        Mode::Read { key, what, lines, scroll } => {
+            render_reader(frame, key, *what, lines, *scroll, theme);
         }
         Mode::Help => render_help(frame, theme),
         Mode::Startup => render_startup(frame, app, theme),
@@ -332,18 +339,8 @@ fn work_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
         lines.push(line.draw(app, theme, area.width));
         if is_expanded {
             let room = usize::from(area.width).saturating_sub(DETAIL_INDENT + 2);
-            let news = app
-                .news
-                .iter()
-                .filter(|news| news.issue == work.key())
-                .take(6)
-                .flat_map(|news| {
-                    let when = age(app.now - news.found_at);
-                    wrap(&format!("{} ({when})", news.text), room)
-                })
-                .collect();
             let rows = vec![
-                ("News", news),
+                ("News", news_lines(app, &work.key(), room)),
                 ("Folder", wrap(&work.folder.display().to_string(), room)),
                 ("Branch", wrap(&work.branch, room)),
                 ("Link", vec![fit(&work.url(), room)]),
@@ -517,18 +514,18 @@ fn hint_line(app: &App, theme: &Theme) -> Line<'static> {
         (Mode::Filter, _) => "↑/↓ nav  |  enter keep  |  esc clear",
         (_, Pane::Sections) => "↑/↓ nav | → issues | f find | d remove search | ? help",
         _ if app.current() == Section::Work => {
-            "enter open | n add link | e expand | o browser | d remove | ? help"
+            "enter open | n add link | o browser | c Claude Code | d remove | ? help"
         }
         _ => "↑/↓ nav | ← lists | enter start | e expand | s skip | ? help",
     };
     Line::styled(hints, theme.dim)
 }
 
-const HELP: [(&str, &str); 18] = [
+const HELP: [(&str, &str); 19] = [
     ("↑ ↓ ← →", "move around (or h j k l)"),
     ("e, space", "show or hide details"),
     ("enter", "start: fork, clone and make a branch"),
-    ("", "  in My work: read the brief"),
+    ("", "  in My work: open the issue's page"),
     ("/", "filter the listed issues"),
     ("f", "find issues on GitHub: rust llm"),
     ("", "  size:small  stars:5000  label:bug"),
@@ -539,7 +536,8 @@ const HELP: [(&str, &str); 18] = [
     ("x", "block the project: never show it"),
     ("r", "look for new issues"),
     ("a", "turn AI review on or off"),
-    ("b", "in My work: full brief by Claude"),
+    ("c, t", "in My work: Claude Code, or a terminal"),
+    ("v, b", "in My work: brief, or a new one by Claude"),
     ("d", "remove a search, or an issue in My work"),
     ("q", "quit"),
     ("", ""),
@@ -571,7 +569,7 @@ fn render_startup(frame: &mut Frame, app: &App, theme: &Theme) {
         explain("On", "Claude rates size and clarity, and"),
         explain("", "explains each issue. Uses your Claude usage."),
         explain("Off", "GitHub data and simple rules only."),
-        explain("", "Claude is never used."),
+        explain("", "Claude is used only when you open it."),
         Line::default(),
         Line::styled("  ←/→ change  |  enter continue  |  q quit", theme.dim),
     ];
@@ -589,11 +587,108 @@ fn render_confirm(frame: &mut Frame, question: &str, theme: &Theme) {
     dialog(frame, "sure?", lines, WIDTH, theme);
 }
 
-fn render_reader(frame: &mut Frame, title: &str, text: &[String], scroll: usize, theme: &Theme) {
-    let whole = frame.area();
-    let area = Rect { x: 2, y: 1, width: whole.width - 4, height: whole.height - 2 };
-    let block = boxed("brief", theme).style(theme.ground);
-    let [heading, _, body, hints] = Layout::vertical([
+/// Everything about one issue in My work.
+fn render_page(frame: &mut Frame, app: &App, key: &str, theme: &Theme) {
+    let Some(work) = app.find_work(key) else {
+        return;
+    };
+    let (block, [heading, _, body, hints]) = full_box(frame, "my work", theme);
+    let bold = theme.ink.add_modifier(Modifier::BOLD);
+    let width = usize::from(heading.width);
+    let language = work.candidate.project.language_name();
+    let about = format!("{key} · {language} · {}", work.stage.name());
+    // What just happened wins over where you are.
+    let message = app.busy.as_ref().or(app.status.as_ref());
+    let message = message.map(|text| fit(text, width / 2)).unwrap_or_default();
+    let about = fit(&about, width.saturating_sub(message.width() + 6));
+    let line = spread(
+        vec![Span::raw("  "), Span::styled(about, theme.dim)],
+        vec![Span::styled(message, theme.ink), Span::raw("  ")],
+        heading.width,
+    );
+    frame.render_widget(line, heading);
+
+    let room = width.saturating_sub(DETAIL_INDENT + 3);
+    let mut lines: Vec<Line> = wrap(&work.candidate.issue.title, width.saturating_sub(6))
+        .into_iter()
+        .map(|text| Line::styled(format!("   {text}"), bold))
+        .collect();
+    lines.push(Line::default());
+    lines.extend(detail_lines(page_rows(app, work, room), theme));
+    frame.render_widget(Paragraph::new(lines), body);
+    let keys = if work.is_set_up() {
+        "c Claude Code | v brief | t terminal | o browser | i issue | r check | esc back"
+    } else {
+        "enter set up | o browser | d remove | esc back"
+    };
+    frame.render_widget(Line::styled(keys, theme.dim).centered(), hints);
+    frame.render_widget(block, frame.area().inner(Margin { horizontal: 2, vertical: 1 }));
+}
+
+fn page_rows(app: &App, work: &Work, room: usize) -> Vec<(&'static str, Vec<String>)> {
+    let next = match work.next_step() {
+        Step::SetUp => "Press enter to fork and clone the project.",
+        Step::HandOff => "Press enter to hand it to Claude Code, or t to work in a terminal.",
+        Step::Wait if work.stage == Stage::Merged => "Merged. Nothing left to do.",
+        Step::Wait => "Waiting for the maintainers.",
+    };
+    let mut rows = vec![("Next", wrap(next, room))];
+    if work.is_set_up() {
+        let changes = app.changes.get(&work.key());
+        rows.push(("Changes", changes.map_or_else(|| vec!["looking".into()], change_lines)));
+    }
+    rows.push(("News", news_lines(app, &work.key(), room)));
+    if work.is_set_up() {
+        rows.push(("Folder", wrap(&work.folder.display().to_string(), room)));
+        rows.push(("Branch", wrap(&work.branch, room)));
+    }
+    rows.push(("Link", wrap(&work.url(), room)));
+    rows.into_iter()
+        .map(|(label, mut texts)| {
+            texts.iter_mut().for_each(|text| *text = fit(text, room));
+            texts.push(String::new());
+            (label, texts)
+        })
+        .filter(|(_, texts)| texts.len() > 1)
+        .collect()
+}
+
+fn change_lines(changes: &Changes) -> Vec<String> {
+    const MOST: usize = 5;
+    if changes.commits.is_empty() && changes.files.is_empty() {
+        return vec![String::from("none yet")];
+    }
+    let mut lines = vec![format!(
+        "{} · {} not committed",
+        plural(changes.commits.len(), "commit"),
+        plural(changes.files.len(), "file")
+    )];
+    let items: Vec<&String> = changes.commits.iter().chain(&changes.files).collect();
+    lines.extend(items.iter().take(MOST).map(|item| format!("- {item}")));
+    if items.len() > MOST {
+        lines.push(format!("  and {} more", items.len() - MOST));
+    }
+    lines
+}
+
+fn news_lines(app: &App, key: &str, room: usize) -> Vec<String> {
+    const MOST: usize = 6;
+    app.news
+        .iter()
+        .filter(|news| news.issue == key)
+        .take(MOST)
+        .flat_map(|news| {
+            let when = age(app.now - news.found_at);
+            wrap(&format!("{} ({when})", news.text), room)
+        })
+        .collect()
+}
+
+/// A box that covers the whole screen, with a heading and a line for hints.
+fn full_box(frame: &mut Frame, title: &'static str, theme: &Theme) -> (Block<'static>, [Rect; 4]) {
+    let area = frame.area().inner(Margin { horizontal: 2, vertical: 1 });
+    let block = boxed(title, theme).style(theme.ground);
+    let parts = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(1),
@@ -601,8 +696,26 @@ fn render_reader(frame: &mut Frame, title: &str, text: &[String], scroll: usize,
     ])
     .areas(block.inner(area));
     frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    frame.render_widget(Line::styled(format!("  {title}"), theme.dim), heading);
+    (block, parts)
+}
+
+fn render_reader(
+    frame: &mut Frame,
+    key: &str,
+    what: Reading,
+    text: &[String],
+    scroll: usize,
+    theme: &Theme,
+) {
+    let (name, keys) = match what {
+        Reading::Brief => ("brief", "↑/↓ scroll  |  space page down  |  o browser  |  esc back"),
+        Reading::Handoff => {
+            ("handoff", "enter open Claude Code  |  ↑/↓ scroll  |  space page down  |  esc back")
+        }
+    };
+    let (block, [heading, _, body, hints]) = full_box(frame, name, theme);
+    frame.render_widget(block, frame.area().inner(Margin { horizontal: 2, vertical: 1 }));
+    frame.render_widget(Line::styled(format!("  {key}"), theme.dim), heading);
     let lines: Vec<Line> = text
         .iter()
         .skip(scroll)
@@ -617,8 +730,7 @@ fn render_reader(frame: &mut Frame, title: &str, text: &[String], scroll: usize,
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), body);
-    let hint = Line::styled("↑/↓ scroll  |  space page down  |  esc close", theme.dim);
-    frame.render_widget(hint.centered(), hints);
+    frame.render_widget(Line::styled(keys, theme.dim).centered(), hints);
 }
 
 fn render_help(frame: &mut Frame, theme: &Theme) {
@@ -773,8 +885,22 @@ mod tests {
         }];
         press(&mut app, "<jjjj>e");
         insta::assert_snapshot!(draw(&app, 100, 20));
-        press(&mut app, "\n");
+        press(&mut app, "\nv");
         insta::assert_snapshot!(draw(&app, 100, 20));
+    }
+
+    #[test]
+    fn the_page_of_an_issue() {
+        let mut app = app();
+        app.work = vec![crate::track::samples::work("acme/tool", 5)];
+        app.show_work("acme/tool#5");
+        press(&mut app, "\n");
+        let changes = Changes {
+            commits: vec!["Return an error for an empty file".into()],
+            files: vec!["src/config.rs".into(), "tests/config.rs".into()],
+        };
+        app.changes.insert("acme/tool#5".into(), changes);
+        insta::assert_snapshot!(draw(&app, 100, 24));
     }
 
     #[test]
@@ -800,9 +926,11 @@ mod tests {
                 draw(&app, width, height);
             }
         }
-        press(&mut app, "<jjjj>\n");
-        for width in 1..90 {
-            draw(&app, width, 12);
+        for keys in ["<jjjj>\n", "v", "\nd"] {
+            press(&mut app, keys);
+            for width in 1..90 {
+                draw(&app, width, 12);
+            }
         }
     }
 

@@ -4,6 +4,7 @@ mod ai;
 mod config;
 mod discover;
 mod github;
+mod handoff;
 mod issues;
 mod nudge;
 mod output;
