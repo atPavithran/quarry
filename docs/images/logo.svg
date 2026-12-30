@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#141414"/>
+  <rect x="8" y="8" width="496" height="496" rx="104" stroke="#363636" stroke-width="16"/>
+  <!-- a wall of stone, and the one block worth taking out of it -->
+  <g fill="#6a6a6a">
+    <rect x="96" y="324" width="92" height="92"/>
+    <rect x="202" y="324" width="92" height="92"/>
+    <rect x="308" y="324" width="92" height="92"/>
+    <rect x="96" y="218" width="92" height="92"/>
+    <rect x="202" y="218" width="92" height="92"/>
+  </g>
+  <rect x="322" y="96" width="108" height="108" fill="#e1e1e1"/>
+</svg>
