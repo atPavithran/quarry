@@ -29,6 +29,8 @@ pub enum Pane {
 /// What typing does right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
+    /// The first screen: choose whether AI review is on.
+    Startup,
     Browse,
     /// Narrowing down the listed issues.
     Filter,
@@ -41,6 +43,9 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Quit,
+    /// The AI choice was made; start fetching.
+    Begin,
+    SwitchAi(bool),
     /// Fetch "For you" again.
     Refresh,
     /// Run a GitHub search.
@@ -76,6 +81,9 @@ pub struct App {
     pub for_you: List,
     pub searches: Vec<(String, List)>,
     pub pins: BTreeSet<String>,
+    pub ai: bool,
+    /// How many issues Claude has reviewed, while it is busy.
+    pub reviewing: Option<Progress>,
     pub section: usize,
     pub focus: Pane,
     pub mode: Mode,
@@ -110,6 +118,8 @@ impl App {
             for_you,
             searches,
             pins: BTreeSet::new(),
+            ai: false,
+            reviewing: None,
             section: 0,
             focus: Pane::Issues,
             mode: Mode::Browse,
@@ -170,7 +180,7 @@ impl App {
         let words: Vec<String> =
             self.filter.to_lowercase().split_whitespace().map(String::from).collect();
         let section = self.current();
-        let matching: Vec<&Candidate> = self
+        let mut matching: Vec<&Candidate> = self
             .in_section(&section)
             .filter(|candidate| {
                 let text = format!(
@@ -184,10 +194,9 @@ impl App {
                 words.iter().all(|word| text.contains(word))
             })
             .collect();
-        Lane::ALL
-            .iter()
-            .flat_map(|lane| matching.iter().copied().filter(move |c| c.lane == *lane))
-            .collect()
+        // By lane, then best first. Equal scores keep their order.
+        matching.sort_by_key(|c| (Lane::ALL.iter().position(|lane| *lane == c.lane), -c.score));
+        matching
     }
 
     pub fn selected(&self) -> Option<&Candidate> {
@@ -235,6 +244,7 @@ impl App {
         }
         self.status = None;
         match self.mode.clone() {
+            Mode::Startup => self.startup_key(key.code),
             Mode::Browse => self.browse_key(key.code),
             Mode::Filter => {
                 self.filter_key(key.code);
@@ -245,6 +255,21 @@ impl App {
                 self.mode = Mode::Browse;
                 None
             }
+        }
+    }
+
+    fn startup_key(&mut self, key: KeyCode) -> Option<Action> {
+        match key {
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l' | ' ') => {
+                self.ai = !self.ai;
+                None
+            }
+            KeyCode::Enter => {
+                self.mode = Mode::Browse;
+                Some(Action::Begin)
+            }
+            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Quit),
+            _ => None,
         }
     }
 
@@ -275,6 +300,12 @@ impl App {
             KeyCode::Char('f') => self.mode = Mode::Find(String::new()),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('r') => return self.refresh(),
+            KeyCode::Char('a') => {
+                self.ai = !self.ai;
+                let state = if self.ai { "on" } else { "off: Claude will not be used" };
+                self.status = Some(format!("AI review is {state}"));
+                return Some(Action::SwitchAi(self.ai));
+            }
             KeyCode::Enter if self.focus == Pane::Sections => self.focus = Pane::Issues,
             KeyCode::Delete | KeyCode::Char('d') if self.focus == Pane::Sections => {
                 return self.remove_search();
@@ -534,6 +565,18 @@ mod tests {
 
         assert_eq!(press(&mut app, "<d"), [Action::RemoveSearch("rust llm".into())]);
         assert_eq!(app.current(), Section::Lane(Lane::DeepDive));
+    }
+
+    #[test]
+    fn the_ai_choice_comes_before_anything_else() {
+        let mut app = app();
+        app.mode = Mode::Startup;
+        assert_eq!(press(&mut app, "rfs"), [], "nothing can be fetched yet");
+        assert!(!app.ai);
+
+        assert_eq!(press(&mut app, ">\n"), [Action::Begin]);
+        assert!(app.ai);
+        assert_eq!(press(&mut app, "a"), [Action::SwitchAi(false)]);
     }
 
     #[test]

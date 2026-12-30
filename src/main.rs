@@ -1,10 +1,12 @@
 //! Entry point for the `quarry` command.
 
+mod ai;
 mod config;
 mod discover;
 mod github;
 mod issues;
 mod output;
+mod process;
 mod rank;
 mod search;
 mod store;
@@ -29,6 +31,14 @@ use store::{FOR_YOU, Mark, Store};
 struct Cli {
     #[command(subcommand)]
     command: Option<Task>,
+
+    /// Open the app with AI review on, without asking
+    #[arg(long, conflicts_with = "no_ai")]
+    ai: bool,
+
+    /// Open the app with AI review off, without asking
+    #[arg(long)]
+    no_ai: bool,
 }
 
 #[derive(Subcommand)]
@@ -58,11 +68,17 @@ enum Task {
 }
 
 fn main() -> Result<()> {
-    let Some(task) = Cli::parse().command else {
+    let cli = Cli::parse();
+    let Some(task) = cli.command else {
         if !std::io::stdout().is_terminal() {
             bail!("the app needs a terminal; try `quarry list` or `quarry --help`");
         }
-        return tui::run(config::data_folder()?, Config::load()?);
+        let ai_choice = match (cli.ai, cli.no_ai) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        };
+        return tui::run(config::data_folder()?, Config::load()?, ai_choice);
     };
     match task {
         Task::List => list(),

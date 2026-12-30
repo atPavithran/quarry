@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::ai::Review;
 use crate::issues::{Comment, Issue, Project};
 
 /// Whether someone else is already on an issue.
@@ -43,6 +44,9 @@ pub struct Candidate {
     pub size: Size,
     pub lane: Lane,
     pub score: i32,
+    /// Kept apart from the saved list, and added when it is read.
+    #[serde(skip)]
+    pub review: Option<Review>,
 }
 
 impl Size {
@@ -92,7 +96,16 @@ impl Candidate {
             score: score(&issue, &project, claim, now),
             issue,
             project,
+            review: None,
         })
+    }
+
+    /// Replaces our guesses with what Claude found.
+    pub fn apply_review(&mut self, review: Review) {
+        self.size = review.size;
+        self.lane = lane(review.size, &self.project);
+        self.score += (i32::from(review.clarity) - 3) * 8;
+        self.review = Some(review);
     }
 }
 
@@ -355,6 +368,18 @@ mod tests {
         assert_eq!(lane(Size::Medium, &famous), Lane::Profile);
         assert_eq!(lane(Size::Medium, &slow), Lane::DeepDive);
         assert_eq!(lane(Size::Large, &famous), Lane::DeepDive);
+    }
+
+    #[test]
+    fn a_review_moves_an_issue_to_the_right_lane() {
+        let mut candidate = Candidate::new(issue("a/b", 1), project("a/b"), now()).unwrap();
+        assert_eq!(candidate.lane, Lane::DeepDive);
+        let score = candidate.score;
+
+        candidate.apply_review(crate::ai::samples::review(Size::Small));
+
+        assert_eq!(candidate.lane, Lane::QuickWin);
+        assert!(candidate.score > score, "clear issues move up");
     }
 
     #[test]

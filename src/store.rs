@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::ai::Review;
 use crate::config::Config;
+use crate::issues::Issue;
 use crate::rank::Candidate;
 
 const TABLES: &str = "
@@ -26,6 +28,11 @@ CREATE TABLE IF NOT EXISTS skipped (
     repo TEXT NOT NULL,
     number INTEGER NOT NULL,
     PRIMARY KEY (repo, number)
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    issue TEXT PRIMARY KEY,
+    issue_updated_at TEXT NOT NULL,
+    review TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS marks (
     repo TEXT NOT NULL COLLATE NOCASE,
@@ -112,7 +119,7 @@ impl Store {
         Ok(())
     }
 
-    /// A saved list, without skipped issues and blocked projects.
+    /// A saved list with its reviews, without skipped issues and blocked projects.
     ///
     /// `None` when it was never saved, or was saved by a version of quarry
     /// that stored it differently. Either way it can simply be fetched again.
@@ -139,7 +146,33 @@ impl Store {
             !skipped.contains(&(issue.repo.clone(), issue.number))
                 && !blocked.iter().any(|repo| repo.eq_ignore_ascii_case(&issue.repo))
         });
+        for candidate in &mut feed.candidates {
+            if let Some(review) = self.review(&candidate.issue)? {
+                candidate.apply_review(review);
+            }
+        }
         Ok(Some(feed))
+    }
+
+    pub fn save_review(&self, issue: &Issue, review: &Review) -> Result<()> {
+        self.database.execute(
+            "INSERT OR REPLACE INTO reviews VALUES (?1, ?2, ?3)",
+            params![issue.key(), issue.updated_at.to_rfc3339(), serde_json::to_string(review)?],
+        )?;
+        Ok(())
+    }
+
+    /// The saved review, unless the issue has changed since.
+    fn review(&self, issue: &Issue) -> Result<Option<Review>> {
+        let review: Option<String> = self
+            .database
+            .query_row(
+                "SELECT review FROM reviews WHERE issue = ?1 AND issue_updated_at = ?2",
+                [issue.key(), issue.updated_at.to_rfc3339()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(review.and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     pub fn remove_feed(&self, name: &str) -> Result<()> {
@@ -237,6 +270,24 @@ mod tests {
 
         store.unmark("c/d", Mark::Block).unwrap();
         assert_eq!(store.feed("rust").unwrap().unwrap().candidates.len(), 2);
+    }
+
+    #[test]
+    fn reviews_last_until_the_issue_changes() {
+        let store = Store::in_memory();
+        let mut candidate = Candidate::new(issue("a/b", 1), project("a/b"), now()).unwrap();
+        let review = crate::ai::samples::review(crate::rank::Size::Small);
+        store.save_review(&candidate.issue, &review).unwrap();
+
+        let saved = |candidate: &Candidate| {
+            let feed = Feed { fetched_at: now(), candidates: vec![candidate.clone()] };
+            store.save_feed("rust", &feed).unwrap();
+            store.feed("rust").unwrap().unwrap().candidates.remove(0).review
+        };
+        assert_eq!(saved(&candidate), Some(review));
+
+        candidate.issue.updated_at = now();
+        assert_eq!(saved(&candidate), None);
     }
 
     #[test]

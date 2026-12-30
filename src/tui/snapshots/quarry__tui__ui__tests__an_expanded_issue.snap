@@ -2,7 +2,7 @@
 source: src/tui/ui.rs
 expression: "draw(&app, 100, 24)"
 ---
-"  updated just now                                                                4 issues for you  "
+"  updated just now                                                       AI off │ 4 issues for you  "
 "                                                                                                    "
 "  ┌─ quarry ─────────────────────────────────────────────────────────────────────────────────────┐  "
 "  │                                                                                              │  "
@@ -11,7 +11,7 @@ expression: "draw(&app, 100, 24)"
 "  │    For you             4 │   Quick wins ──────────────────────────────────────────────────── │  "
 "  │    Quick wins          2 │   ⌄ Fix the streaming timeout              Rust · acme/tool   5d  │  "
 "  │    Profile             0 │       Issue     acme/tool#1 Fix the streaming timeout             │  "
-"  │    Deep dives          2 │       Status    small · unclaimed                                 │  "
+"  │    Deep dives          2 │       Status    small · unclaimed · not AI-reviewed               │  "
 "  │                          │       Project   5.0k stars · 60% of outside PRs merged, usually   │  "
 "  │                          │                 in 30 hours                                       │  "
 "  │                          │       Labels    good first issue                                  │  "
