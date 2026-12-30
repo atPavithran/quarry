@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::rank::Candidate;
 
-/// An issue you are working on.
+/// An issue you are working on, or want to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Work {
     pub candidate: Candidate,
+    /// Both are empty until the issue is set up.
     pub folder: PathBuf,
     pub branch: String,
     pub stage: Stage,
@@ -25,6 +26,8 @@ pub struct Work {
 /// In the order they are listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Stage {
+    /// Saved, but not forked or cloned yet.
+    Saved,
     Started,
     InReview,
     Merged,
@@ -33,6 +36,7 @@ pub enum Stage {
 impl Stage {
     pub fn name(self) -> &'static str {
         match self {
+            Stage::Saved => "Not started",
             Stage::Started => "Working on",
             Stage::InReview => "Pull request open",
             Stage::Merged => "Merged",
@@ -41,6 +45,23 @@ impl Stage {
 }
 
 impl Work {
+    /// An issue to remember, with nothing set up.
+    pub fn saved(candidate: Candidate, now: DateTime<Utc>) -> Self {
+        Self {
+            candidate,
+            folder: PathBuf::new(),
+            branch: String::new(),
+            stage: Stage::Saved,
+            pull_request: None,
+            started_at: now,
+            brief: String::new(),
+        }
+    }
+
+    pub fn is_set_up(&self) -> bool {
+        !self.branch.is_empty()
+    }
+
     pub fn key(&self) -> String {
         self.candidate.issue.key()
     }
@@ -112,11 +133,12 @@ pub struct News {
 }
 
 /// The stage and pull request a snapshot leads to.
-pub fn progress(snapshot: &Snapshot) -> (Stage, Option<u32>) {
+pub fn progress(work: &Work, snapshot: &Snapshot) -> (Stage, Option<u32>) {
     match &snapshot.pull {
         Some(pull) if pull.state == PullState::Merged => (Stage::Merged, Some(pull.number)),
         Some(pull) if pull.state == PullState::Open => (Stage::InReview, Some(pull.number)),
-        _ => (Stage::Started, None),
+        _ if work.is_set_up() => (Stage::Started, None),
+        _ => (Stage::Saved, None),
     }
 }
 
@@ -245,14 +267,15 @@ mod tests {
 
     #[test]
     fn a_pull_request_moves_through_its_stages() {
+        let work = samples::work("a/b", 1);
         let mut snapshot = Snapshot { issue_is_open: true, ..Snapshot::default() };
-        assert_eq!(progress(&snapshot), (Stage::Started, None));
+        assert_eq!(progress(&work, &snapshot), (Stage::Started, None));
 
         let mut open = pull(PullState::Open);
         open.checks_failed = true;
         open.reviews = vec![(remark("ann", 2), Verdict::ChangesRequested)];
         snapshot.pull = Some(open);
-        assert_eq!(progress(&snapshot), (Stage::InReview, Some(9)));
+        assert_eq!(progress(&work, &snapshot), (Stage::InReview, Some(9)));
         assert_eq!(
             texts(&snapshot),
             ["ann asked for changes", "checks failed on your pull request"]
@@ -260,11 +283,14 @@ mod tests {
 
         snapshot.pull = Some(pull(PullState::Merged));
         snapshot.issue_is_open = false;
-        assert_eq!(progress(&snapshot), (Stage::Merged, Some(9)));
+        assert_eq!(progress(&work, &snapshot), (Stage::Merged, Some(9)));
         assert_eq!(texts(&snapshot), ["your pull request was merged"]);
 
         snapshot.pull = Some(pull(PullState::Closed));
-        assert_eq!(progress(&snapshot), (Stage::Started, None), "you can try again");
+        assert_eq!(progress(&work, &snapshot), (Stage::Started, None), "you can try again");
+
+        let saved = Work::saved(work.candidate, work.started_at);
+        assert_eq!(progress(&saved, &snapshot), (Stage::Saved, None));
     }
 
     #[test]

@@ -14,16 +14,29 @@ use crate::process;
 use crate::rank::{self, Candidate, Claim};
 use crate::track::{Stage, Work};
 
-/// Forks the project on GitHub and prepares a local branch.
-///
-/// Nothing from the project is run: installing and testing are left to you.
+/// Looks up an issue to keep in My work, without setting anything up.
+pub fn find(repo: &str, number: u32) -> Result<Work> {
+    let project = github::project(repo)?;
+    let issue = github::issue(&project.name, number)?;
+    Ok(Work::saved(Candidate::chosen(issue, project, Utc::now()), Utc::now()))
+}
+
+/// Sets up a suggested issue, unless someone took it in the meantime.
 pub fn start(candidate: &Candidate, workspace: &Path) -> Result<Work> {
-    let repo = candidate.issue.repo.as_str();
-    let folder = workspace.join(folder_name(repo).context("the project has an unusual name")?);
-    let issue = github::issue(repo, candidate.issue.number)?;
+    let issue = github::issue(&candidate.issue.repo, candidate.issue.number)?;
     if rank::claim(&issue, Utc::now()) == Claim::Taken {
         bail!("someone has just taken {}", issue.key());
     }
+    set_up(Work::saved(Candidate { issue, ..candidate.clone() }, Utc::now()), workspace)
+}
+
+/// Forks the project on GitHub and prepares a local branch.
+///
+/// Nothing from the project is run: installing and testing are left to you.
+pub fn set_up(work: Work, workspace: &Path) -> Result<Work> {
+    let issue = &work.candidate.issue;
+    let repo = issue.repo.as_str();
+    let folder = workspace.join(folder_name(repo).context("the project has an unusual name")?);
 
     let upstream = format!("https://github.com/{repo}.git");
     if folder.exists() {
@@ -52,15 +65,9 @@ pub fn start(candidate: &Candidate, workspace: &Path) -> Result<Work> {
         git(Some(&folder), &["switch", "--quiet", "--create", &branch, "FETCH_HEAD"])?;
     }
 
-    Ok(Work {
-        candidate: Candidate { issue, ..candidate.clone() },
-        folder,
-        branch,
-        stage: Stage::Started,
-        pull_request: None,
-        started_at: Utc::now(),
-        brief: String::new(),
-    })
+    let mut work = Work { folder, branch, stage: Stage::Started, ..work };
+    work.brief = basic_brief(&work);
+    Ok(work)
 }
 
 fn clone(fork: &str, folder: &Path) -> Result<()> {

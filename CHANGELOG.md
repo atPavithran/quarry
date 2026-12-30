@@ -12,3 +12,4 @@ Changes a user would notice, newest first.
 - AI review is a choice made on the first screen. When it is off, Claude is never used.
 - Press enter on an issue (or run `quarry start owner/name#42`) to fork, clone, branch and get a brief.
 - Started issues are followed: replies, reviews, failed checks, merges and competing pull requests, each notified once. `quarry check` and the timers in `systemd/` do it in the background.
+- Press `n` (or run `quarry add <link>`) to keep any GitHub issue in My work, and set it up later.

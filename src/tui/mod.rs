@@ -22,7 +22,7 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use crate::ai::{self, Claude, Review};
 use crate::config::Config;
 use crate::discover;
-use crate::issues::Issue;
+use crate::issues::{Issue, parse_link};
 use crate::nudge;
 use crate::rank::Candidate;
 use crate::search::Search;
@@ -47,6 +47,8 @@ enum Message {
         progress: Progress,
     },
     ReviewsDone(Result<()>),
+    /// The issue behind a link was found.
+    Added(Result<Box<Work>>),
     Started(Result<Box<Work>>),
     /// Started issues were checked; anything new is already saved.
     Checked(Result<usize>),
@@ -176,7 +178,9 @@ impl Runner {
             Action::Skip { repo, number } => self.store.skip(&repo, number)?,
             Action::Pin(repo) => self.store.mark(&repo, Mark::Pin)?,
             Action::Block(repo) => self.store.mark(&repo, Mark::Block)?,
+            Action::Add(link) => self.add_issue(&link)?,
             Action::Start(key) => self.start_issue(&key)?,
+            Action::SetUp(key) => self.set_up_issue(&key)?,
             Action::WriteBrief(key) => self.write_brief(&key),
             Action::Seen(key) => {
                 self.store.mark_seen(&key)?;
@@ -186,7 +190,7 @@ impl Runner {
                 self.store.remove_work(&key)?;
                 self.app.work = self.store.work()?;
                 self.app.news = self.store.news()?;
-                self.app.status = Some(format!("Stopped tracking {key}"));
+                self.app.status = Some(format!("Removed {key}"));
                 self.reload_lists()?;
             }
             Action::Unpin(repo) => self.store.unmark(&repo, Mark::Pin)?,
@@ -254,15 +258,41 @@ impl Runner {
             .with_context(|| format!("{key} is no longer listed"))?;
         let folder = self.config.workspace()?;
         self.app.busy = Some(format!("setting up {key}"));
-        let sender = self.sender.clone();
-        thread::spawn(move || {
-            let result = workspace::start(&candidate, &folder).map(|mut work| {
-                work.brief = workspace::basic_brief(&work);
-                Box::new(work)
-            });
-            let _ = sender.send(Message::Started(result));
+        self.in_background(move || {
+            Message::Started(workspace::start(&candidate, &folder).map(Box::new))
         });
         Ok(())
+    }
+
+    fn set_up_issue(&mut self, key: &str) -> Result<()> {
+        let work = self.find_work(key)?;
+        let folder = self.config.workspace()?;
+        self.app.busy = Some(format!("setting up {key}"));
+        self.in_background(move || {
+            Message::Started(workspace::set_up(work, &folder).map(Box::new))
+        });
+        Ok(())
+    }
+
+    fn add_issue(&mut self, link: &str) -> Result<()> {
+        let (repo, number) = parse_link(link)?;
+        self.app.busy = Some(format!("looking up {repo}#{number}"));
+        self.in_background(move || Message::Added(workspace::find(&repo, number).map(Box::new)));
+        Ok(())
+    }
+
+    fn find_work(&self, key: &str) -> Result<Work> {
+        let found = self.app.work.iter().find(|work| work.key() == key).cloned();
+        found.with_context(|| format!("{key} is no longer in My work"))
+    }
+
+    /// Does slow work without freezing the screen.
+    fn in_background(&self, work: impl FnOnce() -> Message + Send + 'static) {
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            // Sending fails only when the app has already closed.
+            let _ = sender.send(work());
+        });
     }
 
     fn write_brief(&mut self, key: &str) {
@@ -387,6 +417,21 @@ impl Runner {
                 self.app.clamp_cursor();
                 if let Err(error) = result {
                     self.app.status = Some(format!("could not check your issues: {error:#}"));
+                }
+            }
+            Message::Added(result) => {
+                self.app.busy = None;
+                match result {
+                    Ok(work) => {
+                        let is_new = self.store.add_work(&work)?;
+                        self.app.work = self.store.work()?;
+                        self.reload_lists()?;
+                        let key = work.key();
+                        self.app.show_work(&key);
+                        let what = if is_new { "Added" } else { "Already in My work:" };
+                        self.app.status = Some(format!("{what} {key}"));
+                    }
+                    Err(error) => self.app.status = Some(format!("{error:#}")),
                 }
             }
             Message::Started(result) => {

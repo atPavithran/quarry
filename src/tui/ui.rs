@@ -169,6 +169,17 @@ fn prompt_line(app: &App, theme: &Theme, width: u16) -> Line<'static> {
                 left.push(Span::styled(" rust llm size:small", theme.faint));
             }
         }
+        Mode::Add(text) => {
+            left.push(Span::styled("issue link: ", bold));
+            // The end of a long link matters more than its start.
+            let room = usize::from(width).saturating_sub(30);
+            let hidden = text.chars().count().saturating_sub(room);
+            left.push(Span::styled(text.chars().skip(hidden).collect::<String>(), theme.ink));
+            left.push(Span::styled(" ", theme.caret));
+            if text.is_empty() {
+                left.push(Span::styled(" https://github.com/owner/name/issues/42", theme.faint));
+            }
+        }
         Mode::Filter => {
             left.push(Span::styled("filter: ", bold));
             left.push(Span::styled(app.filter.clone(), theme.ink));
@@ -289,8 +300,8 @@ fn work_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
     let visible = app.visible_work();
     if visible.is_empty() {
         return message(
-            "Nothing started yet.",
-            "Pick an issue from another list and press enter.",
+            "Nothing here yet.",
+            "Press enter on an issue in another list, or n to add one by its link.",
             theme,
             area.width,
         );
@@ -334,7 +345,7 @@ fn work_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
             let rows = vec![
                 ("News", news),
                 ("Folder", wrap(&work.folder.display().to_string(), room)),
-                ("Branch", vec![fit(&work.branch, room)]),
+                ("Branch", wrap(&work.branch, room)),
                 ("Link", vec![fit(&work.url(), room)]),
             ];
             lines.extend(detail_lines(rows, theme));
@@ -502,17 +513,18 @@ fn project_summary(candidate: &Candidate) -> String {
 fn hint_line(app: &App, theme: &Theme) -> Line<'static> {
     let hints = match (&app.mode, app.focus) {
         (Mode::Find(_), _) => "enter search  |  esc cancel",
+        (Mode::Add(_), _) => "enter add  |  esc cancel",
         (Mode::Filter, _) => "↑/↓ nav  |  enter keep  |  esc clear",
         (_, Pane::Sections) => "↑/↓ nav | → issues | f find | d remove search | ? help",
         _ if app.current() == Section::Work => {
-            "enter brief | e expand | o open | b AI brief | d drop | ? help"
+            "enter open | n add link | e expand | o browser | d remove | ? help"
         }
         _ => "↑/↓ nav | ← lists | enter start | e expand | s skip | ? help",
     };
     Line::styled(hints, theme.dim)
 }
 
-const HELP: [(&str, &str); 17] = [
+const HELP: [(&str, &str); 18] = [
     ("↑ ↓ ← →", "move around (or h j k l)"),
     ("e, space", "show or hide details"),
     ("enter", "start: fork, clone and make a branch"),
@@ -520,6 +532,7 @@ const HELP: [(&str, &str); 17] = [
     ("/", "filter the listed issues"),
     ("f", "find issues on GitHub: rust llm"),
     ("", "  size:small  stars:5000  label:bug"),
+    ("n", "add an issue to My work by its link"),
     ("o", "open in the browser"),
     ("s", "skip this issue for good"),
     ("p", "pin the project: always check it"),
@@ -527,7 +540,7 @@ const HELP: [(&str, &str); 17] = [
     ("r", "look for new issues"),
     ("a", "turn AI review on or off"),
     ("b", "in My work: full brief by Claude"),
-    ("d", "remove a search or a started issue"),
+    ("d", "remove a search, or an issue in My work"),
     ("q", "quit"),
     ("", ""),
 ];

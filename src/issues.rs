@@ -1,5 +1,6 @@
 //! What we know about issues and the projects they belong to.
 
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,30 @@ pub struct Project {
     pub outside_closed: u32,
     pub outside_merged: u32,
     pub median_merge_hours: Option<u32>,
+}
+
+/// Reads `owner/name#42` or a link to an issue, copied from anywhere on its
+/// page. Returns the project's name and the issue's number.
+pub fn parse_link(text: &str) -> Result<(String, u32)> {
+    let text = text.trim();
+    let path = text.trim_start_matches("https://").trim_start_matches("http://");
+    let found = match path.trim_start_matches("www.").strip_prefix("github.com/") {
+        Some(path) => {
+            let mut parts = path.split(['/', '?', '#']);
+            let (owner, name) = (parts.next(), parts.next());
+            if parts.next() == Some("pull") {
+                bail!("that is a pull request; use the link of its issue");
+            }
+            owner.zip(name).zip(parts.next()).map(|((o, n), number)| (format!("{o}/{n}"), number))
+        }
+        None => text.split_once('#').map(|(repo, number)| (repo.to_string(), number)),
+    };
+    found
+        .filter(|(repo, _)| {
+            repo.split_once('/').is_some_and(|(o, n)| !o.is_empty() && !n.is_empty())
+        })
+        .and_then(|(repo, number)| Some((repo, number.parse().ok()?)))
+        .with_context(|| format!("{text:?} is not a link to a GitHub issue"))
 }
 
 impl Issue {
@@ -122,6 +147,23 @@ pub mod samples {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_are_read_however_they_were_copied() {
+        for link in [
+            "https://github.com/acme/tool.rs/issues/42",
+            " github.com/acme/tool.rs/issues/42/ ",
+            "https://www.github.com/acme/tool.rs/issues/42?tab=x#issuecomment-1",
+            "acme/tool.rs#42",
+        ] {
+            assert_eq!(parse_link(link).unwrap(), ("acme/tool.rs".into(), 42), "{link}");
+        }
+        for bad in ["", "42", "acme#42", "/#42", "https://github.com/acme/tool", "a/b#x"] {
+            assert!(parse_link(bad).is_err(), "{bad}");
+        }
+        let error = parse_link("https://github.com/acme/tool/pull/7").unwrap_err();
+        assert!(error.to_string().contains("pull request"));
+    }
 
     #[test]
     fn merge_rate_needs_enough_pull_requests() {
