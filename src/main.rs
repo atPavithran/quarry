@@ -9,6 +9,7 @@ mod issues;
 mod nudge;
 mod output;
 mod process;
+mod pull;
 mod rank;
 mod search;
 mod store;
@@ -16,9 +17,9 @@ mod track;
 mod tui;
 mod workspace;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 
@@ -72,6 +73,11 @@ enum Task {
         /// A link to the issue, or acme/tool#42
         issue: String,
     },
+    /// Push your work and open a pull request, after you confirm
+    Raise {
+        /// A link to the issue, or acme/tool#42
+        issue: String,
+    },
     /// Show a blocked project again
     Unblock {
         /// Such as acme/tool
@@ -104,6 +110,7 @@ fn main() -> Result<()> {
         Task::Check => check(),
         Task::Start { issue } => start(&issue),
         Task::Add { issue } => add(&issue),
+        Task::Raise { issue } => raise(&issue),
         Task::Unblock { name } => Store::open(&config::data_folder()?)?.unmark(&name, Mark::Block),
         Task::Repo { name } => list_project(&name),
     }
@@ -154,6 +161,35 @@ fn add(link: &str) -> Result<()> {
     } else {
         println!("{} is already in My work.", work.key());
     }
+    Ok(())
+}
+
+fn raise(link: &str) -> Result<()> {
+    let (repo, number) = parse_link(link)?;
+    let folder = config::data_folder()?;
+    let store = Store::open(&folder)?;
+    let key = format!("{repo}#{number}");
+    let work = store
+        .work()?
+        .into_iter()
+        .find(|work| work.key().eq_ignore_ascii_case(&key))
+        .with_context(|| format!("{key} is not in My work"))?;
+    if let Some(number) = work.pull_request {
+        bail!("it already has a pull request: #{number}");
+    }
+    let draft = workspace::draft(&work, &folder)?;
+    println!("{}", draft.text());
+    print!("Push {} and open this pull request on {repo}? [y/N] ", work.branch);
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        println!("Nothing was sent.");
+        return Ok(());
+    }
+    let number = workspace::raise(&work, &draft)?;
+    store.update_work(&work.key(), |work| work.raised(number))?;
+    println!("Opened https://github.com/{repo}/pull/{number}");
     Ok(())
 }
 

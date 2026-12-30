@@ -14,3 +14,4 @@ Changes a user would notice, newest first.
 - Started issues are followed: replies, reviews, failed checks, merges and competing pull requests, each notified once. `quarry check` and the timers in `systemd/` do it in the background.
 - Press `n` (or run `quarry add <link>`) to keep any GitHub issue in My work, and set it up later.
 - An issue in My work has its own page, with your commits, news and the next step. From there, `c` hands it to Claude Code and `t` opens a terminal.
+- `p` on the page of an issue shows the pull request, lets you edit it, and opens it after you confirm. Later it pushes new commits.

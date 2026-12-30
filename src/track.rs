@@ -58,6 +58,11 @@ impl Work {
         }
     }
 
+    pub fn raised(&mut self, pull_request: u32) {
+        self.stage = Stage::InReview;
+        self.pull_request = Some(pull_request);
+    }
+
     pub fn is_set_up(&self) -> bool {
         !self.branch.is_empty()
     }
@@ -66,10 +71,14 @@ impl Work {
         self.candidate.issue.key()
     }
 
-    pub fn next_step(&self) -> Step {
+    /// `changes` is `None` while the folder has not been looked at.
+    pub fn next_step(&self, changes: Option<&Changes>) -> Step {
+        let is_committed = changes.is_some_and(|c| !c.commits.is_empty() && c.files.is_empty());
         match self.stage {
             Stage::Saved => Step::SetUp,
+            Stage::Started if is_committed => Step::Raise,
             Stage::Started => Step::HandOff,
+            Stage::InReview if changes.is_some_and(|c| c.unpushed > 0) => Step::Push,
             Stage::InReview | Stage::Merged => Step::Wait,
         }
     }
@@ -92,6 +101,8 @@ pub struct Changes {
     pub commits: Vec<String>,
     /// Files that are changed but not committed.
     pub files: Vec<String>,
+    /// How many of the commits are not on GitHub yet.
+    pub unpushed: usize,
 }
 
 /// What to do next, which is what enter does on the issue's page.
@@ -99,6 +110,10 @@ pub struct Changes {
 pub enum Step {
     SetUp,
     HandOff,
+    /// Open a pull request.
+    Raise,
+    /// Add new commits to the open pull request.
+    Push,
     Wait,
 }
 
@@ -316,6 +331,24 @@ mod tests {
 
         let saved = Work::saved(work.candidate, work.started_at);
         assert_eq!(progress(&saved, &snapshot), (Stage::Saved, None));
+    }
+
+    #[test]
+    fn the_next_step_follows_the_work() {
+        let mut work = samples::work("a/b", 1);
+        let mut changes = Changes::default();
+        assert_eq!(work.next_step(None), Step::HandOff);
+        assert_eq!(work.next_step(Some(&changes)), Step::HandOff);
+
+        changes = Changes { commits: vec!["Fix".into()], files: vec!["a".into()], unpushed: 1 };
+        assert_eq!(work.next_step(Some(&changes)), Step::HandOff, "something is unfinished");
+        changes.files.clear();
+        assert_eq!(work.next_step(Some(&changes)), Step::Raise);
+
+        work.stage = Stage::InReview;
+        assert_eq!(work.next_step(Some(&changes)), Step::Push);
+        changes.unpushed = 0;
+        assert_eq!(work.next_step(Some(&changes)), Step::Wait);
     }
 
     #[test]

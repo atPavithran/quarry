@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::issues::{Comment, Issue, Project};
 use crate::process;
+use crate::pull::Draft;
 use crate::track::{Pull, PullState, Remark, Snapshot, Verdict, Work};
 
 const PROJECT_QUERY: &str = "
@@ -176,6 +177,30 @@ pub fn fork(repo: &str, me: &Account) -> Result<String> {
     let fork: SearchItem =
         serde_json::from_str(&text).context("GitHub sent an unexpected reply")?;
     Ok(fork.full_name)
+}
+
+/// Opens a pull request against the project's main branch. Never repeated
+/// automatically, so a slow reply cannot open two.
+pub fn create_pull(repo: &str, head: &str, draft: &Draft) -> Result<u32> {
+    #[derive(Deserialize)]
+    struct About {
+        default_branch: String,
+    }
+    #[derive(Deserialize)]
+    struct Created {
+        number: u32,
+    }
+    let about: About =
+        serde_json::from_str(&with_retries(|| gh(&["api", &format!("repos/{repo}")], None))?)
+            .context("GitHub sent an unexpected reply")?;
+    let request = json!({
+        "title": draft.title, "body": draft.body, "head": head, "base": about.default_branch,
+    });
+    let path = format!("repos/{repo}/pulls");
+    let text = gh(&["api", "-X", "POST", &path, "--input", "-"], Some(&request.to_string()))?;
+    let created: Created =
+        serde_json::from_str(&text).context("GitHub sent an unexpected reply")?;
+    Ok(created.number)
 }
 
 fn repo_variables(repo: &str) -> Result<Value> {

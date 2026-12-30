@@ -165,7 +165,7 @@
 | **2** | **Look around** | **↑ ↓** to move, **e** for details, **o** to open the issue in your browser. |
 | **3** | **Search** | **f**, then words such as `rust llm`. **/** filters what is already listed. |
 | **4** | **Start one** | **Enter**, then **y**. It forks the project to your account, clones it, makes a branch and writes the brief. |
-| **5** | **Come back** | **My work** holds the brief and any news. You write the code and open the pull request. |
+| **5** | **Come back** | **My work** hands the issue to Claude Code, opens the pull request when you confirm, and shows the news. |
 
 It also works without the full-screen app:
 
