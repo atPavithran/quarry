@@ -18,6 +18,8 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 
 use crate::ai::{self, Claude, Review};
 use crate::config::Config;
@@ -27,9 +29,9 @@ use crate::nudge;
 use crate::rank::Candidate;
 use crate::search::Search;
 use crate::store::{FOR_YOU, Feed, Mark, Store};
-use crate::track::Work;
+use crate::track::{Changes, Work};
 use crate::workspace;
-use app::{Action, App, List, Mode, Progress};
+use app::{Action, App, CHECKING, List, Mode, Progress, Reading};
 
 /// News from background work. `search` is `None` for "For you".
 enum Message {
@@ -47,6 +49,11 @@ enum Message {
         progress: Progress,
     },
     ReviewsDone(Result<()>),
+    /// An issue's folder was looked at.
+    Inspected {
+        key: String,
+        result: Result<Changes>,
+    },
     /// The issue behind a link was found.
     Added(Result<Box<Work>>),
     Started(Result<Box<Work>>),
@@ -152,8 +159,8 @@ impl Runner {
                 if action == Action::Quit {
                     return Ok(());
                 }
-                if let Err(error) = self.perform(action) {
-                    self.app.status = Some(error.to_string());
+                if let Err(error) = self.perform(action, terminal) {
+                    self.app.status = Some(format!("{error:#}"));
                 }
             }
             while let Ok(message) = messages.try_recv() {
@@ -166,7 +173,7 @@ impl Runner {
         }
     }
 
-    fn perform(&mut self, action: Action) -> Result<()> {
+    fn perform(&mut self, action: Action, terminal: &mut DefaultTerminal) -> Result<()> {
         match action {
             Action::Quit => {}
             Action::Begin => self.begin()?,
@@ -182,6 +189,32 @@ impl Runner {
             Action::Start(key) => self.start_issue(&key)?,
             Action::SetUp(key) => self.set_up_issue(&key)?,
             Action::WriteBrief(key) => self.write_brief(&key),
+            Action::Inspect(key) => {
+                self.store.mark_seen(&key)?;
+                self.app.news = self.store.news()?;
+                self.inspect(&key);
+            }
+            Action::HandOff(key) => {
+                let (_, text) = workspace::write_handoff(&self.find_work(&key)?, &self.folder)?;
+                self.app.read(key, Reading::Handoff, &text);
+            }
+            Action::OpenClaude(key) => {
+                let work = self.find_work(&key)?;
+                workspace::enter(&work)?;
+                let (file, _) = workspace::write_handoff(&work, &self.folder)?;
+                self.leave_for(ai::open(&work.folder, &file), terminal)?;
+                self.inspect(&key);
+            }
+            Action::OpenShell(key) => {
+                let work = self.find_work(&key)?;
+                workspace::enter(&work)?;
+                let shell = std::env::var_os("SHELL").unwrap_or_else(|| "sh".into());
+                let mut command = Command::new(shell);
+                command.current_dir(&work.folder);
+                self.leave_for(command, terminal)?;
+                self.inspect(&key);
+            }
+            Action::Check => self.check_started_issues(),
             Action::Seen(key) => {
                 self.store.mark_seen(&key)?;
                 self.app.news = self.store.news()?;
@@ -281,9 +314,31 @@ impl Runner {
         Ok(())
     }
 
+    /// Looks at an issue's folder. Large projects take a moment.
+    fn inspect(&self, key: &str) {
+        if let Some(work) = self.app.find_work(key).filter(|work| work.is_set_up()).cloned() {
+            self.in_background(move || Message::Inspected {
+                key: work.key(),
+                result: workspace::changes(&work),
+            });
+        }
+    }
+
+    /// Gives the terminal to another program until it is closed.
+    fn leave_for(&mut self, mut command: Command, terminal: &mut DefaultTerminal) -> Result<()> {
+        let name = command.get_program().to_string_lossy().into_owned();
+        ratatui::restore();
+        println!("Opening {name}. Close it to come back to quarry.");
+        let result = command.status();
+        enable_raw_mode()?;
+        execute!(std::io::stdout(), EnterAlternateScreen)?;
+        terminal.clear()?;
+        result.with_context(|| format!("could not run {name}; is it installed?"))?;
+        Ok(())
+    }
+
     fn find_work(&self, key: &str) -> Result<Work> {
-        let found = self.app.work.iter().find(|work| work.key() == key).cloned();
-        found.with_context(|| format!("{key} is no longer in My work"))
+        self.app.find_work(key).cloned().with_context(|| format!("{key} is no longer in My work"))
     }
 
     /// Does slow work without freezing the screen.
@@ -296,7 +351,7 @@ impl Runner {
     }
 
     fn write_brief(&mut self, key: &str) {
-        let Some(work) = self.app.work.iter().find(|work| work.key() == key).cloned() else {
+        let Some(work) = self.app.find_work(key).cloned() else {
             return;
         };
         if self.app.busy.is_some() {
@@ -415,10 +470,24 @@ impl Runner {
                 self.app.work = self.store.work()?;
                 self.app.news = self.store.news()?;
                 self.app.clamp_cursor();
-                if let Err(error) = result {
-                    self.app.status = Some(format!("could not check your issues: {error:#}"));
+                match result {
+                    Err(error) => {
+                        self.app.status = Some(format!("could not check your issues: {error:#}"));
+                    }
+                    // Only worth saying to someone who asked.
+                    Ok(count) if self.app.status.as_deref() == Some(CHECKING) => {
+                        let found = if count == 0 { "Nothing new" } else { "There is news" };
+                        self.app.status = Some(String::from(found));
+                    }
+                    Ok(_) => {}
                 }
             }
+            Message::Inspected { key, result } => match result {
+                Ok(changes) => {
+                    self.app.changes.insert(key, changes);
+                }
+                Err(error) => self.app.status = Some(format!("{error:#}")),
+            },
             Message::Added(result) => {
                 self.app.busy = None;
                 match result {
@@ -447,6 +516,7 @@ impl Runner {
                 self.app.work = self.store.work()?;
                 self.reload_lists()?;
                 self.app.status = Some(format!("{} is ready in My work", work.key()));
+                self.inspect(&work.key());
                 if self.claude.is_on() {
                     self.write_brief(&work.key());
                 }

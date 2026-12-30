@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::github::clean;
+use crate::handoff;
 use crate::process;
 use crate::rank::{Candidate, Size};
 
@@ -91,6 +92,17 @@ impl Claude {
             }
         }
     }
+}
+
+/// Opens Claude Code for you to work in. This is your own session, with
+/// your own settings and permissions, so it does not depend on AI review.
+pub fn open(folder: &Path, handoff: &Path) -> Command {
+    let mut command = Command::new("claude");
+    command.current_dir(folder).arg(handoff::prompt(&handoff.display().to_string()));
+    if let Some(folder) = handoff.parent() {
+        command.arg("--add-dir").arg(folder);
+    }
+    command
 }
 
 #[derive(Deserialize)]

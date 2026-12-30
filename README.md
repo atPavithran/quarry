@@ -112,8 +112,8 @@
     <td width="50%" valign="top"><samp>
       <b>AI review is a switch, not a requirement</b>
       <br><br>
-      On, Claude rates each issue and says what you would learn. Off, Claude is never
-      called, and simple rules do the ranking.
+      On, Claude rates each issue and says what you would learn. Off, simple rules do the
+      ranking, and Claude runs only when you open it.
     </samp></td>
     <td width="50%" valign="top"><samp>
       <b>Follows what you started</b>

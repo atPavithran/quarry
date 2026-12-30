@@ -10,9 +10,10 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 
 use crate::github::{self, clean};
+use crate::handoff;
 use crate::process;
 use crate::rank::{self, Candidate, Claim};
-use crate::track::{Stage, Work};
+use crate::track::{Changes, Stage, Work};
 
 /// Looks up an issue to keep in My work, without setting anything up.
 pub fn find(repo: &str, number: u32) -> Result<Work> {
@@ -56,18 +57,116 @@ pub fn set_up(work: Work, workspace: &Path) -> Result<Work> {
     }
 
     // Start from the project's latest code; an older fork may be behind.
-    git(Some(&folder), &["fetch", "--quiet", "upstream", "HEAD"])?;
+    fetch_base(&folder)?;
     let branch = branch_name(issue.number, &issue.title);
     let exists = git(Some(&folder), &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
     if exists {
         git(Some(&folder), &["switch", "--quiet", &branch])?;
     } else {
-        git(Some(&folder), &["switch", "--quiet", "--create", &branch, "FETCH_HEAD"])?;
+        git(Some(&folder), &["switch", "--quiet", "--create", &branch, BASE])?;
     }
 
     let mut work = Work { folder, branch, stage: Stage::Started, ..work };
     work.brief = basic_brief(&work);
     Ok(work)
+}
+
+/// The project's latest code, under a name that cannot clash with a branch.
+const BASE: &str = "refs/quarry/base";
+
+fn fetch_base(folder: &Path) -> Result<()> {
+    git(Some(folder), &["fetch", "--quiet", "upstream", &format!("+HEAD:{BASE}")])?;
+    Ok(())
+}
+
+/// Looks at what you did so far.
+pub fn changes(work: &Work) -> Result<Changes> {
+    let folder = existing_folder(work)?;
+    if git(Some(folder), &["rev-parse", "--verify", "--quiet", BASE]).is_err() {
+        fetch_base(folder)?;
+    }
+    let lines = |text: String| text.lines().map(clean).collect::<Vec<_>>();
+    let range = format!("{BASE}..{}", work.branch);
+    let commits = git(Some(folder), &["log", "--max-count=50", "--format=%s", &range, "--"])?;
+    // Several issues of one project share a folder, so the files may belong
+    // to another one.
+    let files = if current_branch(folder)? == work.branch {
+        git(Some(folder), &["status", "--porcelain"])?
+    } else {
+        String::new()
+    };
+    let files = files.lines().filter_map(|line| line.get(3..)).map(clean).collect();
+    Ok(Changes { commits: lines(commits), files })
+}
+
+/// Makes sure the folder is on this issue's branch before you work in it.
+pub fn enter(work: &Work) -> Result<()> {
+    let folder = existing_folder(work)?;
+    let current = current_branch(folder)?;
+    if current == work.branch {
+        return Ok(());
+    }
+    if !git(Some(folder), &["status", "--porcelain"])?.is_empty() {
+        bail!("{current} has changes that are not committed; commit them first");
+    }
+    git(Some(folder), &["switch", "--quiet", &work.branch])?;
+    Ok(())
+}
+
+fn current_branch(folder: &Path) -> Result<String> {
+    git(Some(folder), &["branch", "--show-current"])
+}
+
+fn existing_folder(work: &Work) -> Result<&Path> {
+    if !work.is_set_up() || !work.folder.is_dir() {
+        bail!("{} has no folder; it may have been deleted", work.key());
+    }
+    Ok(&work.folder)
+}
+
+/// Lines about using AI in the project's contributing files.
+pub fn ai_rules(folder: &Path) -> Vec<String> {
+    const MOST: usize = 10;
+    const LARGEST_FILE: u64 = 200_000;
+    let mut rules = Vec::new();
+    for file in top_files(folder) {
+        let name = file.to_lowercase();
+        if name.contains("ai_policy") || name.contains("ai-policy") {
+            rules.push(format!("The project has an AI policy: {file}"));
+        }
+        let is_guide = ["contributing", "ai_policy", "ai-policy", "agents.md", "pull_request"]
+            .iter()
+            .any(|sign| name.contains(sign));
+        let path = folder.join(&file);
+        // A link could point at a private file elsewhere on your computer.
+        let is_plain = fs::symlink_metadata(&path)
+            .is_ok_and(|about| about.is_file() && about.len() <= LARGEST_FILE);
+        if is_guide && is_plain {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            rules.extend(handoff::ai_rules(&text).iter().map(|rule| clean(rule)));
+        }
+    }
+    rules.truncate(MOST);
+    rules
+}
+
+/// Writes the handoff file, outside the project so it is never committed,
+/// and returns its path and text.
+pub fn write_handoff(work: &Work, data_folder: &Path) -> Result<(PathBuf, String)> {
+    let text = handoff::write(work, &changes(work)?, &ai_rules(existing_folder(work)?));
+    let folder = handoff_folder(work, data_folder)?;
+    fs::create_dir_all(&folder)
+        .with_context(|| format!("could not create {}", folder.display()))?;
+    let path = folder.join("handoff.md");
+    fs::write(&path, &text).with_context(|| format!("could not write {}", path.display()))?;
+    Ok((path, text))
+}
+
+/// Each issue has its own folder, so Claude sees only that one.
+fn handoff_folder(work: &Work, data_folder: &Path) -> Result<PathBuf> {
+    let issue = &work.candidate.issue;
+    let name = folder_name(&issue.repo).context("the project has an unusual name")?;
+    Ok(data_folder.join("handoffs").join(format!("{name}-{}", issue.number)))
 }
 
 fn clone(fork: &str, folder: &Path) -> Result<()> {
@@ -116,12 +215,15 @@ fn git(folder: Option<&Path>, arguments: &[&str]) -> Result<String> {
     if let Some(folder) = folder {
         command.arg("-C").arg(folder);
     }
+    // Hooks and file watchers are programs a project may have set up, and
+    // quarry never runs those.
+    command.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
     command.args(arguments).env("GIT_TERMINAL_PROMPT", "0");
     let output = process::run(&mut command, None)?;
     if !output.status.success() {
         bail!("git failed: {}", clean(&String::from_utf8_lossy(&output.stderr)));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_string())
 }
 
 /// Turns `owner/name` into one folder name, or `None` if it could end up
@@ -204,17 +306,19 @@ pub fn basic_brief(work: &Work) -> String {
          - Comment on the issue to say you are taking it.\n\
          - For a large change, agree on the approach with a maintainer first.\n\n\
          ## When it is ready\n\n\
-         git push -u origin {branch}\ngh pr create --repo {repo}\n",
+         Commit your work, then open the issue in quarry.\n",
         title = issue.title,
         key = issue.key(),
         url = issue.url,
         folder = work.folder.display(),
         branch = work.branch,
-        body = if issue.body.trim().is_empty() { "(no description)" } else { issue.body.trim() },
+        body = match handoff::quote(&issue.body) {
+            body if body.is_empty() => String::from("(no description)"),
+            body => body,
+        },
         rules = list(rules),
         language = work.candidate.project.language_name(),
         setup = list(setup),
-        repo = issue.repo,
     )
 }
 

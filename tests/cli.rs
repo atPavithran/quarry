@@ -161,6 +161,7 @@ fn starting_an_issue_prepares_a_branch() {
         stdout(&output).trim().to_string()
     };
     assert_eq!(git(&["branch", "--show-current"]), "issue-1-fix-the-empty-config-crash");
+    assert!(!git(&["rev-parse", "refs/quarry/base"]).is_empty());
     assert_eq!(git(&["config", "remote.origin.url"]), "https://github.com/me/tool.git");
     assert_eq!(git(&["config", "remote.upstream.url"]), "https://github.com/acme/tool.git");
     assert_eq!(git(&["config", "user.email"]), "7+me@users.noreply.github.com");
