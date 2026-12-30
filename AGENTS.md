@@ -17,12 +17,13 @@ Read them in this order:
 | `src/ai.rs` | Every request to Claude, and the on/off switch |
 | `src/workspace.rs` | Fork, clone, branch and the basic brief |
 | `src/handoff.rs` | Writes what Claude Code is told about an issue |
+| `src/pull.rs` | The pull request text, before it is sent |
 | `src/track.rs`, `src/nudge.rs` | Follows started issues; notifies |
 | `src/tui/app.rs` | What the app shows and how keys change it |
 | `src/tui/ui.rs`, `src/tui/text.rs` | Draws it |
 | `src/tui/mod.rs` | The event loop and background work |
 
-`issues`, `rank`, `search`, `track`, `handoff` and `tui/app` are plain logic without I/O, so they are tested with plain values. `scripts/hygiene.sh` keeps them that way.
+`issues`, `rank`, `search`, `track`, `handoff`, `pull` and `tui/app` are plain logic without I/O, so they are tested with plain values. `scripts/hygiene.sh` keeps them that way.
 
 ## Set up a clone
 

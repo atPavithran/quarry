@@ -68,6 +68,7 @@ pub enum Mode {
 pub enum Reading {
     Brief,
     Handoff,
+    PullRequest,
 }
 
 /// Something `mod.rs` has to do, because it reaches outside the app.
@@ -104,6 +105,14 @@ pub enum Action {
     HandOff(String),
     /// Open Claude Code with the handoff.
     OpenClaude(String),
+    /// Show the pull request text before anything is sent.
+    Draft(String),
+    /// Change the pull request text in your editor.
+    EditDraft(String),
+    /// Push and open the pull request.
+    Raise(String),
+    /// Push new commits to the open pull request.
+    Push(String),
     /// Open a terminal in the issue's folder.
     OpenShell(String),
     /// Ask GitHub what is new in My work.
@@ -475,6 +484,13 @@ impl App {
                 self.mode = Mode::Page(issue_key.clone());
                 return Some(Action::OpenClaude(issue_key));
             }
+            KeyCode::Enter if what == Reading::PullRequest => {
+                self.ask_to_raise(&issue_key);
+                return None;
+            }
+            KeyCode::Char('e') if what == Reading::PullRequest => {
+                return Some(Action::EditDraft(issue_key));
+            }
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                 self.mode = Mode::Page(issue_key);
                 return None;
@@ -520,12 +536,56 @@ impl App {
                 self.status = Some(String::from(CHECKING));
                 Some(Action::Check)
             }
-            KeyCode::Enter => match self.find_work(issue_key)?.next_step() {
-                Step::SetUp => self.ask_to_set_up(issue_key),
-                Step::HandOff => Some(Action::HandOff(issue_key.to_string())),
-                Step::Wait => None,
-            },
+            KeyCode::Enter => {
+                match self.find_work(issue_key)?.next_step(self.changes.get(issue_key)) {
+                    Step::SetUp => self.ask_to_set_up(issue_key),
+                    Step::HandOff => Some(Action::HandOff(issue_key.to_string())),
+                    Step::Raise | Step::Push => self.pull_request_key(issue_key),
+                    Step::Wait => None,
+                }
+            }
+            KeyCode::Char('p') if self.find_work(issue_key)?.is_set_up() => {
+                self.pull_request_key(issue_key)
+            }
             _ => self.act_on_work(key, issue_key),
+        }
+    }
+
+    /// Opens a pull request, or updates the one there is.
+    fn pull_request_key(&mut self, issue_key: &str) -> Option<Action> {
+        let Some(changes) = self.changes.get(issue_key) else {
+            self.status = Some(String::from("Still looking at the folder"));
+            return None;
+        };
+        let (unpushed, has_commits) = (changes.unpushed, !changes.commits.is_empty());
+        match self.find_work(issue_key)?.pull_request {
+            Some(number) if unpushed > 0 => {
+                let question = format!("Push your new commits to pull request #{number}?");
+                self.ask_unless_busy(question, Action::Push(issue_key.to_string()));
+            }
+            Some(_) => self.status = Some(String::from("Everything is pushed already")),
+            None if has_commits => return Some(Action::Draft(issue_key.to_string())),
+            None => self.status = Some(String::from("Nothing is committed yet")),
+        }
+        None
+    }
+
+    fn ask_to_raise(&mut self, issue_key: &str) {
+        let Some(work) = self.find_work(issue_key) else {
+            return;
+        };
+        let left_out = match self.changes.get(issue_key).map_or(0, |changes| changes.files.len()) {
+            0 => String::new(),
+            1 => String::from(" One file is not committed and stays here."),
+            count => format!(" {count} files are not committed and stay here."),
+        };
+        let question = format!(
+            "Push your branch and open this pull request on {}? Everyone can see it.{left_out}",
+            work.candidate.issue.repo
+        );
+        self.ask_unless_busy(question, Action::Raise(issue_key.to_string()));
+        if let Mode::Confirm { back, .. } = &mut self.mode {
+            **back = Mode::Page(issue_key.to_string());
         }
     }
 
@@ -560,7 +620,7 @@ impl App {
                 };
                 None
             }
-            KeyCode::Char('c' | 'v' | 't' | 'b') if !is_set_up => {
+            KeyCode::Char('c' | 'v' | 't' | 'b' | 'p') if !is_set_up => {
                 self.status = Some(String::from("Press enter to set it up first"));
                 None
             }
@@ -912,6 +972,31 @@ mod tests {
 
         press(&mut app, "dn");
         assert_eq!(app.mode, Mode::Browse);
+    }
+
+    #[test]
+    fn a_pull_request_is_shown_and_confirmed_before_it_is_sent() {
+        let key = || String::from("acme/tool#5");
+        let mut app = app();
+        app.work = vec![crate::track::samples::work("acme/tool", 5)];
+        app.show_work(&key());
+        press(&mut app, "\n");
+        assert_eq!(press(&mut app, "p"), [], "the folder was not looked at yet");
+        app.changes.insert(key(), Changes::default());
+        assert_eq!(press(&mut app, "p"), [], "nothing is committed");
+
+        let commits = vec![String::from("Fix")];
+        app.changes.insert(key(), Changes { commits, unpushed: 1, ..Changes::default() });
+        assert_eq!(press(&mut app, "\n"), [Action::Draft(key())]);
+        app.read(key(), Reading::PullRequest, "Fix");
+        assert_eq!(press(&mut app, "e"), [Action::EditDraft(key())]);
+        assert_eq!(press(&mut app, "\nn"), []);
+        app.read(key(), Reading::PullRequest, "Fix");
+        assert_eq!(press(&mut app, "\ny"), [Action::Raise(key())]);
+
+        app.work[0].raised(9);
+        assert_eq!(press(&mut app, "\nn"), []);
+        assert_eq!(press(&mut app, "\ny"), [Action::Push(key())]);
     }
 
     #[test]

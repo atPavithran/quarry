@@ -2,9 +2,10 @@
 //! instead of GitHub, so these tests need no network or login.
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// A private folder holding stand-in programs.
 struct Sandbox(PathBuf);
@@ -25,14 +26,36 @@ impl Sandbox {
     }
 
     fn run(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_quarry"))
+        self.run_with(arguments, "")
+    }
+
+    fn run_with(&self, arguments: &[&str], input: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_quarry"))
             .args(arguments)
             .env("PATH", format!("{}:/usr/bin:/bin", self.0.display()))
             .env("QUARRY_HOME", self.0.join("home"))
             .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Fails when the program ended without reading, which is fine.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    /// Runs one more program in the sandbox's copy of `acme/tool`.
+    fn shell(&self, script: &str) -> String {
+        let output = Command::new("sh")
+            .args(["-e", "-c", script])
+            .current_dir(self.0.join("oss/acme__tool"))
+            .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
             .output()
-            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output)
     }
 }
 
@@ -51,6 +74,8 @@ fn fake_github() -> String {
         r#"case "$*" in
 *"api user"*) echo '{{"login":"me","id":7}}'; exit ;;
 *repos/acme/tool/forks*) echo '{{"full_name":"me/tool"}}'; exit ;;
+*"api repos/acme/tool") echo '{{"default_branch":"main"}}'; exit ;;
+*repos/acme/tool/pulls*) cat > "$(dirname "$0")/opened"; echo '{{"number":5}}'; exit ;;
 *search/repositories*) echo '{{"items":[{{"full_name":"acme/tool"}}]}}'; exit ;;
 esac
 case "$(cat)" in
@@ -201,6 +226,36 @@ fn an_issue_can_be_added_by_its_link_and_started_later() {
     let started = sandbox.run(&["start", link]);
     assert!(started.status.success(), "{}", stderr(&started));
     assert!(sandbox.0.join("oss/acme__tool").exists());
+}
+
+#[test]
+fn a_pull_request_is_sent_only_after_a_yes() {
+    let sandbox = with_git_projects(Sandbox::new("raise").with_program("gh", &fake_github()));
+    assert!(sandbox.run(&["start", "acme/tool#1"]).status.success());
+    let early = sandbox.run_with(&["raise", "acme/tool#1"], "y\n");
+    assert!(stderr(&early).contains("nothing is committed"), "{}", stderr(&early));
+
+    // A hook the project installed must not run when quarry pushes.
+    sandbox.shell(
+        "mkdir hooks; printf '#!/bin/sh\\ntouch ran\\nexit 1\\n' > hooks/pre-push
+         chmod +x hooks/pre-push; git config core.hooksPath hooks
+         echo fixed >> README.md; git commit -q -m 'Fix the crash' README.md",
+    );
+    let refused = sandbox.run_with(&["raise", "acme/tool#1"], "\n");
+    assert!(stdout(&refused).contains("Nothing was sent"), "{}", stderr(&refused));
+    assert!(!sandbox.0.join("opened").exists());
+
+    let raised = sandbox.run_with(&["raise", "acme/tool#1"], "y\n");
+    assert!(stdout(&raised).contains("/acme/tool/pull/5"), "{}", stderr(&raised));
+    let opened = fs::read_to_string(sandbox.0.join("opened")).unwrap();
+    assert!(opened.contains(r#""head":"me:issue-1-fix-the-empty-config-crash""#), "{opened}");
+    assert!(opened.contains("Fix the crash") && opened.contains("Closes #1"), "{opened}");
+    assert!(!sandbox.0.join("oss/acme__tool/ran").exists(), "the project's hook was run");
+    let pushed = sandbox.shell("git ls-remote origin issue-1-fix-the-empty-config-crash");
+    assert!(!pushed.is_empty(), "the branch is on the fork");
+
+    let twice = sandbox.run_with(&["raise", "acme/tool#1"], "y\n");
+    assert!(stderr(&twice).contains("already has a pull request"));
 }
 
 #[test]

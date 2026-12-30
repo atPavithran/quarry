@@ -120,7 +120,7 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
         }
         Mode::Page(key) => render_page(frame, app, key, theme),
         Mode::Read { key, what, lines, scroll } => {
-            render_reader(frame, key, *what, lines, *scroll, theme);
+            render_reader(frame, app, key, *what, lines, *scroll, theme);
         }
         Mode::Help => render_help(frame, theme),
         Mode::Startup => render_startup(frame, app, theme),
@@ -617,7 +617,7 @@ fn render_page(frame: &mut Frame, app: &App, key: &str, theme: &Theme) {
     lines.extend(detail_lines(page_rows(app, work, room), theme));
     frame.render_widget(Paragraph::new(lines), body);
     let keys = if work.is_set_up() {
-        "c Claude Code | v brief | t terminal | o browser | i issue | r check | esc back"
+        "c Claude Code | t terminal | v brief | p PR | o browser | i issue | r check | esc back"
     } else {
         "enter set up | o browser | d remove | esc back"
     };
@@ -626,9 +626,11 @@ fn render_page(frame: &mut Frame, app: &App, key: &str, theme: &Theme) {
 }
 
 fn page_rows(app: &App, work: &Work, room: usize) -> Vec<(&'static str, Vec<String>)> {
-    let next = match work.next_step() {
+    let next = match work.next_step(app.changes.get(&work.key())) {
         Step::SetUp => "Press enter to fork and clone the project.",
         Step::HandOff => "Press enter to hand it to Claude Code, or t to work in a terminal.",
+        Step::Raise => "Press enter to check and open the pull request.",
+        Step::Push => "Press enter to push your new commits to the pull request.",
         Step::Wait if work.stage == Stage::Merged => "Merged. Nothing left to do.",
         Step::Wait => "Waiting for the maintainers.",
     };
@@ -701,6 +703,7 @@ fn full_box(frame: &mut Frame, title: &'static str, theme: &Theme) -> (Block<'st
 
 fn render_reader(
     frame: &mut Frame,
+    app: &App,
     key: &str,
     what: Reading,
     text: &[String],
@@ -712,10 +715,14 @@ fn render_reader(
         Reading::Handoff => {
             ("handoff", "enter open Claude Code  |  ↑/↓ scroll  |  space page down  |  esc back")
         }
+        Reading::PullRequest => {
+            ("pull request", "enter open it on GitHub  |  e edit  |  ↑/↓ scroll  |  esc back")
+        }
     };
     let (block, [heading, _, body, hints]) = full_box(frame, name, theme);
     frame.render_widget(block, frame.area().inner(Margin { horizontal: 2, vertical: 1 }));
-    frame.render_widget(Line::styled(format!("  {key}"), theme.dim), heading);
+    let status = app.status.as_ref().map(|text| format!(" · {text}")).unwrap_or_default();
+    frame.render_widget(Line::styled(format!("  {key}{status}"), theme.dim), heading);
     let lines: Vec<Line> = text
         .iter()
         .skip(scroll)
@@ -898,6 +905,7 @@ mod tests {
         let changes = Changes {
             commits: vec!["Return an error for an empty file".into()],
             files: vec!["src/config.rs".into(), "tests/config.rs".into()],
+            unpushed: 1,
         };
         app.changes.insert("acme/tool#5".into(), changes);
         insta::assert_snapshot!(draw(&app, 100, 24));

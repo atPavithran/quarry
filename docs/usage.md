@@ -32,6 +32,7 @@ Press `enter` on an issue in My work. The page shows your commits, files that ar
 |---|---|
 | `c` | Shows the handoff. `enter` then opens Claude Code in the project with it |
 | `t` | Opens a terminal in the project, on the issue's branch |
+| `p` | Shows the pull request text. `e` edits it, and `enter` opens the pull request after you confirm. Once it is open, `p` pushes new commits |
 | `v` / `b` | Read the brief / have Claude write a full one |
 | `o` / `i` | Open the pull request / the issue in the browser |
 | `r` | Ask GitHub for news |
@@ -43,3 +44,9 @@ Close Claude Code or the terminal to come back to quarry.
 The handoff tells Claude Code what the issue asks, what you did so far, and to leave pushing and pull requests to you. The project's own rules about AI help come first, when quarry finds any in its contributing files. Read them: some projects do not accept AI-written code.
 
 It is saved in `~/.local/share/quarry/handoffs/`, outside the project, so you can also use it with another tool.
+
+### The pull request
+
+Claude Code writes the title and description when it finishes, as the handoff asks. Without that, quarry suggests one from your commits, using the project's own template if it has one. Edit it until you would say it yourself: it goes out under your name.
+
+`quarry raise <link>` does the same from the command line.

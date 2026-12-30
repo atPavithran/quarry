@@ -12,6 +12,7 @@ use chrono::Utc;
 use crate::github::{self, clean};
 use crate::handoff;
 use crate::process;
+use crate::pull::Draft;
 use crate::rank::{self, Candidate, Claim};
 use crate::track::{Changes, Stage, Work};
 
@@ -86,8 +87,10 @@ pub fn changes(work: &Work) -> Result<Changes> {
         fetch_base(folder)?;
     }
     let lines = |text: String| text.lines().map(clean).collect::<Vec<_>>();
-    let range = format!("{BASE}..{}", work.branch);
-    let commits = git(Some(folder), &["log", "--max-count=50", "--format=%s", &range, "--"])?;
+    // `upstream` too, in case you fetched and rebased onto something newer.
+    let log = ["log", "--max-count=50", "--format=%s", &work.branch];
+    let not_yours = ["--not", BASE, "--remotes=upstream", "--"];
+    let commits = git(Some(folder), &[&log[..], &not_yours].concat())?;
     // Several issues of one project share a folder, so the files may belong
     // to another one.
     let files = if current_branch(folder)? == work.branch {
@@ -96,7 +99,9 @@ pub fn changes(work: &Work) -> Result<Changes> {
         String::new()
     };
     let files = files.lines().filter_map(|line| line.get(3..)).map(clean).collect();
-    Ok(Changes { commits: lines(commits), files })
+    let count = ["rev-list", "--count", &work.branch, "--not", "--remotes=origin"];
+    let unpushed = git(Some(folder), &[&count[..], &not_yours[1..]].concat())?;
+    Ok(Changes { commits: lines(commits), files, unpushed: unpushed.parse().unwrap_or(0) })
 }
 
 /// Makes sure the folder is on this issue's branch before you work in it.
@@ -124,10 +129,17 @@ fn existing_folder(work: &Work) -> Result<&Path> {
     Ok(&work.folder)
 }
 
+/// Reads a project's text file. A link is refused, because it could point at
+/// a private file elsewhere on your computer.
+fn read_plain(path: &Path) -> Option<String> {
+    const LARGEST: u64 = 200_000;
+    let about = fs::symlink_metadata(path).ok()?;
+    (about.is_file() && about.len() <= LARGEST).then(|| fs::read_to_string(path).ok())?
+}
+
 /// Lines about using AI in the project's contributing files.
 pub fn ai_rules(folder: &Path) -> Vec<String> {
     const MOST: usize = 10;
-    const LARGEST_FILE: u64 = 200_000;
     let mut rules = Vec::new();
     for file in top_files(folder) {
         let name = file.to_lowercase();
@@ -137,12 +149,7 @@ pub fn ai_rules(folder: &Path) -> Vec<String> {
         let is_guide = ["contributing", "ai_policy", "ai-policy", "agents.md", "pull_request"]
             .iter()
             .any(|sign| name.contains(sign));
-        let path = folder.join(&file);
-        // A link could point at a private file elsewhere on your computer.
-        let is_plain = fs::symlink_metadata(&path)
-            .is_ok_and(|about| about.is_file() && about.len() <= LARGEST_FILE);
-        if is_guide && is_plain {
-            let text = fs::read_to_string(&path).unwrap_or_default();
+        if is_guide && let Some(text) = read_plain(&folder.join(&file)) {
             rules.extend(handoff::ai_rules(&text).iter().map(|rule| clean(rule)));
         }
     }
@@ -153,13 +160,82 @@ pub fn ai_rules(folder: &Path) -> Vec<String> {
 /// Writes the handoff file, outside the project so it is never committed,
 /// and returns its path and text.
 pub fn write_handoff(work: &Work, data_folder: &Path) -> Result<(PathBuf, String)> {
-    let text = handoff::write(work, &changes(work)?, &ai_rules(existing_folder(work)?));
-    let folder = handoff_folder(work, data_folder)?;
-    fs::create_dir_all(&folder)
-        .with_context(|| format!("could not create {}", folder.display()))?;
-    let path = folder.join("handoff.md");
-    fs::write(&path, &text).with_context(|| format!("could not write {}", path.display()))?;
+    let (changes, rules) = (changes(work)?, ai_rules(existing_folder(work)?));
+    let text = handoff::write(work, &changes, &rules, &draft_path(work, data_folder)?);
+    let path = handoff_folder(work, data_folder)?.join("handoff.md");
+    write_file(&path, &text)?;
     Ok((path, text))
+}
+
+fn write_file(path: &Path, text: &str) -> Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)
+            .with_context(|| format!("could not create {}", folder.display()))?;
+    }
+    fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Exists once you or Claude Code wrote a pull request text.
+fn draft_path(work: &Work, data_folder: &Path) -> Result<PathBuf> {
+    Ok(handoff_folder(work, data_folder)?.join("pull-request.md"))
+}
+
+/// The pull request text: the one that was written, or a suggestion.
+pub fn draft(work: &Work, data_folder: &Path) -> Result<Draft> {
+    let changes = changes(work)?;
+    if changes.commits.is_empty() {
+        bail!("nothing is committed yet");
+    }
+    if let Ok(text) = fs::read_to_string(draft_path(work, data_folder)?) {
+        return Draft::parse(&text).context("the pull request needs a title on its first line");
+    }
+    let template = pull_template(existing_folder(work)?);
+    Ok(Draft::suggest(work, &changes, template.as_deref()))
+}
+
+/// Saves the draft, so it can be edited, and returns where it is.
+pub fn save_draft(work: &Work, data_folder: &Path) -> Result<PathBuf> {
+    let path = draft_path(work, data_folder)?;
+    if !path.exists() {
+        write_file(&path, &draft(work, data_folder)?.text())?;
+    }
+    Ok(path)
+}
+
+fn pull_template(folder: &Path) -> Option<String> {
+    let files = top_files(folder);
+    let file = files.iter().find(|file| {
+        let name = file.to_lowercase();
+        name.rsplit('/').next() == Some("pull_request_template.md")
+    })?;
+    read_plain(&folder.join(file)).filter(|text| !text.trim().is_empty())
+}
+
+/// Pushes the branch to your fork and opens the pull request.
+pub fn raise(work: &Work, draft: &Draft) -> Result<u32> {
+    push(work)?;
+    let origin = git(Some(existing_folder(work)?), &["config", "remote.origin.url"])?;
+    let owner = origin
+        .strip_prefix("https://github.com/")
+        .and_then(|path| path.split('/').next())
+        .with_context(|| format!("{origin} is not a project on GitHub"))?;
+    let head = format!("{owner}:{}", work.branch);
+    github::create_pull(&work.candidate.issue.repo, &head, draft)
+}
+
+/// Pushes the branch to your fork. Never forces, so nothing there is lost.
+pub fn push(work: &Work) -> Result<()> {
+    let refs = format!("refs/heads/{0}:refs/heads/{0}", work.branch);
+    let result =
+        git(Some(existing_folder(work)?), &["push", "--quiet", "--set-upstream", "origin", &refs]);
+    match result {
+        Err(error) if error.to_string().contains("`workflow` scope") => {
+            bail!(
+                "GitHub needs one more permission for this push; run: gh auth refresh -s workflow"
+            )
+        }
+        result => result.map(|_| ()),
+    }
 }
 
 /// Each issue has its own folder, so Claude sees only that one.

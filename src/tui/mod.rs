@@ -54,6 +54,15 @@ enum Message {
         key: String,
         result: Result<Changes>,
     },
+    /// A pull request was opened, and this is its number.
+    Raised {
+        key: String,
+        result: Result<u32>,
+    },
+    Pushed {
+        key: String,
+        result: Result<()>,
+    },
     /// The issue behind a link was found.
     Added(Result<Box<Work>>),
     Started(Result<Box<Work>>),
@@ -214,6 +223,26 @@ impl Runner {
                 self.leave_for(command, terminal)?;
                 self.inspect(&key);
             }
+            Action::Draft(key) => self.show_draft(key)?,
+            Action::EditDraft(key) => {
+                let file = workspace::save_draft(&self.find_work(&key)?, &self.folder)?;
+                self.leave_for(editor(&file), terminal)?;
+                self.show_draft(key)?;
+            }
+            Action::Raise(key) => {
+                let work = self.find_work(&key)?;
+                let draft = workspace::draft(&work, &self.folder)?;
+                self.app.busy = Some(String::from("opening the pull request"));
+                self.in_background(move || Message::Raised {
+                    key,
+                    result: workspace::raise(&work, &draft),
+                });
+            }
+            Action::Push(key) => {
+                let work = self.find_work(&key)?;
+                self.app.busy = Some(String::from("pushing"));
+                self.in_background(move || Message::Pushed { key, result: workspace::push(&work) });
+            }
             Action::Check => self.check_started_issues(),
             Action::Seen(key) => {
                 self.store.mark_seen(&key)?;
@@ -311,6 +340,16 @@ impl Runner {
         let (repo, number) = parse_link(link)?;
         self.app.busy = Some(format!("looking up {repo}#{number}"));
         self.in_background(move || Message::Added(workspace::find(&repo, number).map(Box::new)));
+        Ok(())
+    }
+
+    fn show_draft(&mut self, key: String) -> Result<()> {
+        let work = self.find_work(&key)?;
+        let draft = workspace::draft(&work, &self.folder)?;
+        self.app.read(key, Reading::PullRequest, &draft.text());
+        if !draft.mentions(work.candidate.issue.number) {
+            self.app.status = Some(format!("It does not mention #{}", work.candidate.issue.number));
+        }
         Ok(())
     }
 
@@ -488,6 +527,27 @@ impl Runner {
                 }
                 Err(error) => self.app.status = Some(format!("{error:#}")),
             },
+            Message::Raised { key, result } => {
+                self.app.busy = None;
+                match result {
+                    Ok(number) => {
+                        self.store.update_work(&key, |work| work.raised(number))?;
+                        self.app.work = self.store.work()?;
+                        self.app.status = Some(format!("Opened #{number}; press o to see it"));
+                    }
+                    Err(error) => self.app.status = Some(format!("{error:#}")),
+                }
+                // Even after an error the branch may have been pushed.
+                self.inspect(&key);
+            }
+            Message::Pushed { key, result } => {
+                self.app.busy = None;
+                self.app.status = Some(match result {
+                    Ok(()) => String::from("Pushed"),
+                    Err(error) => format!("{error:#}"),
+                });
+                self.inspect(&key);
+            }
             Message::Added(result) => {
                 self.app.busy = None;
                 match result {
@@ -605,6 +665,19 @@ fn review_all(
             worker.join().unwrap_or_else(|_| Err(anyhow!("a review stopped unexpectedly")))
         })
     })
+}
+
+/// Your editor, which may be set with options, such as `code --wait`.
+fn editor(file: &Path) -> Command {
+    let setting = ["VISUAL", "EDITOR"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| String::from("vi"));
+    let mut words = setting.split_whitespace();
+    let mut command = Command::new(words.next().unwrap_or("vi"));
+    command.args(words).arg(file);
+    command
 }
 
 fn open_in_browser(url: &str) -> Result<()> {
