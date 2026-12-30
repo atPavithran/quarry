@@ -2,7 +2,7 @@
 source: src/tui/ui.rs
 expression: "draw(&app, 100, 20)"
 ---
-"  updated just now                                                       AI off │ 4 issues for you  "
+"  updated just now                                    AI off │ 4 issues for you │ 1 new in My work  "
 "  ┌─ brief ──────────────────────────────────────────────────────────────────────────────────────┐  "
 "  │  acme/tool#5                                                                                 │  "
 "  │                                                                                              │  "

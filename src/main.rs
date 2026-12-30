@@ -5,6 +5,7 @@ mod config;
 mod discover;
 mod github;
 mod issues;
+mod nudge;
 mod output;
 mod process;
 mod rank;
@@ -57,6 +58,8 @@ enum Task {
         #[arg(required = true)]
         words: Vec<String>,
     },
+    /// Check on started issues, and notify you about anything new
+    Check,
     /// Fork a project, clone it and make a branch for one issue
     Start {
         /// Such as acme/tool#42
@@ -91,6 +94,7 @@ fn main() -> Result<()> {
         Task::List => list(),
         Task::Refresh => refresh(),
         Task::Find { words } => find(&words.join(" ")),
+        Task::Check => check(),
         Task::Start { issue } => start(&issue),
         Task::Unblock { name } => Store::open(&config::data_folder()?)?.unmark(&name, Mark::Block),
         Task::Repo { name } => list_project(&name),
@@ -101,6 +105,20 @@ fn list() -> Result<()> {
     match Store::open(&config::data_folder()?)?.feed(FOR_YOU)? {
         Some(feed) => print!("{}", output::candidates(&feed.candidates)),
         None => println!("Nothing saved yet. Run `quarry refresh` first."),
+    }
+    Ok(())
+}
+
+fn check() -> Result<()> {
+    let news = nudge::check(&Store::open(&config::data_folder()?)?)?;
+    if news.is_empty() {
+        println!("Nothing new.");
+    }
+    for item in &news {
+        println!("{}: {}", item.issue, item.text);
+        if let Err(error) = nudge::notify(item) {
+            eprintln!("could not show a notification: {error:#}");
+        }
     }
     Ok(())
 }

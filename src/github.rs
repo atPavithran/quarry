@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::issues::{Comment, Issue, Project};
 use crate::process;
+use crate::track::{Pull, PullState, Remark, Snapshot, Verdict, Work};
 
 const PROJECT_QUERY: &str = "
 query($owner: String!, $name: String!) {
@@ -54,6 +55,39 @@ fragment Details on Issue {
       }
     }
   }
+}";
+
+const SNAPSHOT_QUERY: &str = "
+query($owner: String!, $name: String!, $number: Int!, $branch: String!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      state
+      comments(last: 20) { nodes { ...Remark } }
+      timelineItems(last: 30, itemTypes: [CROSS_REFERENCED_EVENT]) {
+        nodes {
+          ... on CrossReferencedEvent {
+            source {
+              ... on PullRequest { number state author { __typename login } repository { nameWithOwner } }
+            }
+          }
+        }
+      }
+    }
+    pullRequests(headRefName: $branch, first: 10, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes {
+        number state headRefOid
+        author { __typename login }
+        comments(last: 20) { nodes { ...Remark } }
+        reviews(last: 10) {
+          nodes { id state submittedAt authorAssociation author { __typename login } }
+        }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      }
+    }
+  }
+}
+fragment Remark on IssueComment {
+  id createdAt authorAssociation author { __typename login }
 }";
 
 /// Names of projects matching a search, best first by `sort`.
@@ -102,6 +136,17 @@ pub fn issue(repo: &str, number: u32) -> Result<Issue> {
         bail!("{repo}#{number} has been closed");
     }
     Ok(issue.into_issue(repo))
+}
+
+/// Reads what happened to a started issue and its pull request.
+pub fn snapshot(work: &Work, me: &str) -> Result<Snapshot> {
+    let issue = &work.candidate.issue;
+    let mut variables = repo_variables(&issue.repo)?;
+    variables["number"] = json!(issue.number);
+    variables["branch"] = json!(work.branch);
+    let data: RepositoryData<RawSnapshot> = graphql(SNAPSHOT_QUERY, variables)?;
+    let raw = data.repository.with_context(|| format!("{} was not found", issue.repo))?;
+    Ok(raw.into_snapshot(&issue.repo, me))
 }
 
 /// The account `gh` is logged in to.
@@ -329,6 +374,167 @@ struct RawRepositoryName {
     name_with_owner: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSnapshot {
+    issue: Option<RawWatchedIssue>,
+    pull_requests: List<RawWatchedPull>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWatchedIssue {
+    state: String,
+    comments: List<RawRemark>,
+    timeline_items: List<RawMention>,
+}
+
+#[derive(Deserialize)]
+struct RawMention {
+    source: Option<RawMentioningPull>,
+}
+
+/// Empty when the mention is not in a pull request.
+#[derive(Deserialize)]
+struct RawMentioningPull {
+    number: Option<u32>,
+    state: Option<String>,
+    author: Option<RawAuthor>,
+    repository: Option<RawRepositoryName>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWatchedPull {
+    number: u32,
+    state: String,
+    head_ref_oid: String,
+    author: Option<RawAuthor>,
+    comments: List<RawRemark>,
+    reviews: List<RawReview>,
+    commits: List<RawCommit>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRemark {
+    id: String,
+    created_at: DateTime<Utc>,
+    author_association: String,
+    author: Option<RawAuthor>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReview {
+    id: String,
+    state: String,
+    /// Missing while the reviewer is still writing.
+    submitted_at: Option<DateTime<Utc>>,
+    author_association: String,
+    author: Option<RawAuthor>,
+}
+
+#[derive(Deserialize)]
+struct RawCommit {
+    commit: RawChecks,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChecks {
+    status_check_rollup: Option<RawState>,
+}
+
+impl RawSnapshot {
+    fn into_snapshot(self, repo: &str, me: &str) -> Snapshot {
+        let is_me = |author: &Option<RawAuthor>| author.as_ref().is_some_and(|a| a.login == me);
+        let (issue_is_open, issue_comments, mentions) = match self.issue {
+            Some(issue) => {
+                (issue.state == "OPEN", issue.comments.nodes, issue.timeline_items.nodes)
+            }
+            None => (false, Vec::new(), Vec::new()),
+        };
+        let rivals = mentions
+            .into_iter()
+            .filter_map(|mention| mention.source)
+            .filter(|pull| {
+                pull.state.as_deref() == Some("OPEN")
+                    && pull.repository.as_ref().is_some_and(|r| r.name_with_owner == repo)
+                    && !is_me(&pull.author)
+            })
+            .filter_map(|pull| Some((pull.number?, pull.author?.login)))
+            .collect();
+
+        Snapshot {
+            issue_is_open,
+            issue_comments: issue_comments.into_iter().map(RawRemark::into_remark).collect(),
+            // Others may use the same branch name in their own forks.
+            pull: self
+                .pull_requests
+                .nodes
+                .into_iter()
+                .find(|pull| is_me(&pull.author))
+                .map(RawWatchedPull::into_pull),
+            rivals,
+        }
+    }
+}
+
+impl RawWatchedPull {
+    fn into_pull(self) -> Pull {
+        let checks =
+            self.commits.nodes.into_iter().next().and_then(|c| c.commit.status_check_rollup);
+        Pull {
+            number: self.number,
+            state: match self.state.as_str() {
+                "OPEN" => PullState::Open,
+                "MERGED" => PullState::Merged,
+                _ => PullState::Closed,
+            },
+            commit: self.head_ref_oid,
+            checks_failed: checks
+                .is_some_and(|checks| matches!(checks.state.as_str(), "FAILURE" | "ERROR")),
+            comments: self.comments.nodes.into_iter().map(RawRemark::into_remark).collect(),
+            reviews: self.reviews.nodes.into_iter().filter_map(RawReview::into_review).collect(),
+        }
+    }
+}
+
+impl RawRemark {
+    fn into_remark(self) -> Remark {
+        remark(self.id, self.author, &self.author_association, self.created_at)
+    }
+}
+
+impl RawReview {
+    fn into_review(self) -> Option<(Remark, Verdict)> {
+        let verdict = match self.state.as_str() {
+            "APPROVED" => Verdict::Approved,
+            "CHANGES_REQUESTED" => Verdict::ChangesRequested,
+            "COMMENTED" => Verdict::Commented,
+            _ => return None,
+        };
+        let at = self.submitted_at?;
+        Some((remark(self.id, self.author, &self.author_association, at), verdict))
+    }
+}
+
+fn remark(id: String, author: Option<RawAuthor>, association: &str, at: DateTime<Utc>) -> Remark {
+    let is_bot = author.as_ref().is_some_and(|author| author.kind == "Bot");
+    Remark {
+        id,
+        author: author.map_or_else(|| String::from("someone"), |author| author.login),
+        is_bot,
+        is_maintainer: is_team(association),
+        at,
+    }
+}
+
+fn is_team(association: &str) -> bool {
+    matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
+}
+
 impl From<RawProject> for Project {
     fn from(raw: RawProject) -> Self {
         let outside = outside_pulls(&raw.pull_requests.nodes);
@@ -366,12 +572,10 @@ fn outside_pulls(pulls: &[RawPull]) -> Vec<&RawPull> {
     pulls
         .iter()
         .filter(|pull| {
-            let is_team =
-                matches!(pull.author_association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR");
             let is_occasional_person = pull.author.as_ref().is_some_and(|author| {
                 author.kind == "User" && per_author[author.login.as_str()] < REGULAR
             });
-            !is_team && is_occasional_person
+            !is_team(&pull.author_association) && is_occasional_person
         })
         .collect()
 }
@@ -509,6 +713,42 @@ mod tests {
     fn terminal_commands_are_removed_from_text() {
         let issue = raw_issue(json!({ "title": "Fix\u{1b}[2J this\nnow" }));
         assert_eq!(issue.title, "Fix[2J this now");
+    }
+
+    #[test]
+    fn snapshots_find_your_pull_request_and_rivals() {
+        let author = |login: &str| json!({ "__typename": "User", "login": login });
+        let pull = |number: u32, login: &str| {
+            json!({
+                "number": number, "state": "OPEN", "headRefOid": "abc", "author": author(login),
+                "comments": { "nodes": [] },
+                "reviews": { "nodes": [
+                    { "id": "r1", "state": "APPROVED", "submittedAt": "2026-12-01T00:00:00Z",
+                      "authorAssociation": "MEMBER", "author": author("ann") },
+                    { "id": "r2", "state": "PENDING", "submittedAt": null,
+                      "authorAssociation": "MEMBER", "author": author("ann") },
+                ] },
+                "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "FAILURE" } } }] },
+            })
+        };
+        let mention = |number: u32, login: &str| {
+            json!({ "source": { "number": number, "state": "OPEN", "author": author(login),
+                                "repository": { "nameWithOwner": "a/b" } } })
+        };
+        let raw: RawSnapshot = serde_json::from_value(json!({
+            "issue": {
+                "state": "OPEN", "comments": { "nodes": [] },
+                "timelineItems": { "nodes": [mention(8, "me"), mention(9, "bob"), { "source": {} }] },
+            },
+            "pullRequests": { "nodes": [pull(7, "stranger"), pull(8, "me")] },
+        }))
+        .unwrap();
+
+        let snapshot = raw.into_snapshot("a/b", "me");
+
+        assert_eq!(snapshot.rivals, [(9, "bob".to_string())]);
+        let pull = snapshot.pull.unwrap();
+        assert_eq!((pull.number, pull.checks_failed, pull.reviews.len()), (8, true, 1));
     }
 
     #[test]

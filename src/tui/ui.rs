@@ -140,12 +140,16 @@ fn header_line(app: &App, theme: &Theme, width: u16) -> Line<'static> {
         (false, None) => String::from("AI off"),
     };
     let count = plural(app.count(&Section::ForYou), "issue");
+    let news = match app.unseen() {
+        0 => String::new(),
+        unseen => format!(" │ {unseen} new in My work"),
+    };
     spread(
         vec![Span::raw("  "), Span::styled(left, theme.dim)],
         vec![
             Span::styled(ai, theme.dim),
             Span::styled(" │ ", theme.faint),
-            Span::styled(format!("{count} for you"), theme.ink),
+            Span::styled(format!("{count} for you{news}"), theme.ink),
             Span::raw("  "),
         ],
         width,
@@ -304,9 +308,12 @@ fn work_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
         }
         let is_expanded = app.expanded.as_ref() == Some(&work.key());
         let first = lines.len();
+        let has_news = app.news.iter().any(|news| !news.seen && news.issue == work.key());
+        let mark = if has_news { "new · " } else { "" };
+        let language = work.candidate.project.language_name();
         let line = Row {
             title: &work.candidate.issue.title,
-            about: format!("{} · {}", work.candidate.project.language_name(), work.key()),
+            about: format!("{mark}{language} · {}", work.key()),
             when: app.now - work.started_at,
             is_selected: row == app.cursor,
             is_expanded,
@@ -314,7 +321,18 @@ fn work_lines(app: &App, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
         lines.push(line.draw(app, theme, area.width));
         if is_expanded {
             let room = usize::from(area.width).saturating_sub(DETAIL_INDENT + 2);
+            let news = app
+                .news
+                .iter()
+                .filter(|news| news.issue == work.key())
+                .take(6)
+                .flat_map(|news| {
+                    let when = age(app.now - news.found_at);
+                    wrap(&format!("{} ({when})", news.text), room)
+                })
+                .collect();
             let rows = vec![
+                ("News", news),
                 ("Folder", wrap(&work.folder.display().to_string(), room)),
                 ("Branch", vec![fit(&work.branch, room)]),
                 ("Link", vec![fit(&work.url(), room)]),
@@ -377,9 +395,9 @@ impl Row<'_> {
         let has_keyboard = self.is_selected && app.focus == Pane::Issues;
         let when = format!("{:>5}", short_age(self.when));
 
-        // The title gets at least half the row; the project name gives way first.
+        // The title matters most, so the rest gives way first.
         let room = usize::from(width).saturating_sub(5 + when.width() + 2);
-        let about = fit(&self.about, room / 2);
+        let about = fit(&self.about, if room < 60 { room / 3 } else { room / 2 });
         let title = fit(self.title, room.saturating_sub(about.width() + 2));
 
         let title_style =
@@ -485,11 +503,11 @@ fn hint_line(app: &App, theme: &Theme) -> Line<'static> {
     let hints = match (&app.mode, app.focus) {
         (Mode::Find(_), _) => "enter search  |  esc cancel",
         (Mode::Filter, _) => "↑/↓ nav  |  enter keep  |  esc clear",
-        (_, Pane::Sections) => "↑/↓ nav  |  → issues  |  f find  |  d remove search  |  ? help",
+        (_, Pane::Sections) => "↑/↓ nav | → issues | f find | d remove search | ? help",
         _ if app.current() == Section::Work => {
-            "enter brief  |  e expand  |  o open  |  b AI brief  |  d drop  |  ? help"
+            "enter brief | e expand | o open | b AI brief | d drop | ? help"
         }
-        _ => "↑/↓ nav  |  ← lists  |  enter start  |  e expand  |  o open  |  s skip  |  ? help",
+        _ => "↑/↓ nav | ← lists | enter start | e expand | s skip | ? help",
     };
     Line::styled(hints, theme.dim)
 }
@@ -508,8 +526,8 @@ const HELP: [(&str, &str); 17] = [
     ("x", "block the project: never show it"),
     ("r", "look for new issues"),
     ("a", "turn AI review on or off"),
-    ("b", "in My work: have Claude write a full brief"),
-    ("d", "remove a search, or stop tracking an issue"),
+    ("b", "in My work: full brief by Claude"),
+    ("d", "remove a search or a started issue"),
     ("q", "quit"),
     ("", ""),
 ];
@@ -734,6 +752,12 @@ mod tests {
     fn started_issues_and_their_brief() {
         let mut app = app();
         app.work = vec![crate::track::samples::work("acme/tool", 5)];
+        app.news = vec![crate::store::SavedNews {
+            issue: "acme/tool#5".into(),
+            text: "ann asked for changes".into(),
+            found_at: app.now,
+            seen: false,
+        }];
         press(&mut app, "<jjjj>e");
         insta::assert_snapshot!(draw(&app, 100, 20));
         press(&mut app, "\n");

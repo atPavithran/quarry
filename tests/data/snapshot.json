@@ -1,0 +1,56 @@
+{
+  "data": {
+    "repository": {
+      "issue": {
+        "state": "OPEN",
+        "comments": {
+          "nodes": []
+        },
+        "timelineItems": {
+          "nodes": []
+        }
+      },
+      "pullRequests": {
+        "nodes": [
+          {
+            "number": 5,
+            "state": "OPEN",
+            "headRefOid": "abc",
+            "author": {
+              "__typename": "User",
+              "login": "me"
+            },
+            "comments": {
+              "nodes": []
+            },
+            "reviews": {
+              "nodes": [
+                {
+                  "id": "r1",
+                  "state": "CHANGES_REQUESTED",
+                  "submittedAt": "2099-01-01T00:00:00Z",
+                  "authorAssociation": "MEMBER",
+                  "author": {
+                    "__typename": "User",
+                    "login": "ann"
+                  }
+                }
+              ]
+            },
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

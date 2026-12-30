@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::rank::{Candidate, Lane};
-use crate::store::Feed;
+use crate::store::{Feed, SavedNews};
 use crate::track::Work;
 
 use super::text::wrap_document;
@@ -78,6 +78,8 @@ pub enum Action {
     Start(String),
     /// Have Claude write the full brief.
     WriteBrief(String),
+    /// The news about this issue has been read.
+    Seen(String),
     /// Stop tracking an issue. Its folder stays.
     Drop(String),
 }
@@ -104,6 +106,8 @@ pub struct App {
     pub for_you: List,
     pub searches: Vec<(String, List)>,
     pub work: Vec<Work>,
+    /// What happened to started issues, newest first.
+    pub news: Vec<SavedNews>,
     pub pins: BTreeSet<String>,
     /// Where projects are cloned, for showing.
     pub workspace: String,
@@ -147,6 +151,7 @@ impl App {
             for_you,
             searches,
             work: Vec::new(),
+            news: Vec::new(),
             pins: BTreeSet::new(),
             workspace: String::new(),
             busy: None,
@@ -243,13 +248,20 @@ impl App {
             return Vec::new();
         }
         let filter = self.filter.to_lowercase();
-        self.work
+        let mut work: Vec<&Work> = self
+            .work
             .iter()
             .filter(|work| {
                 let text = format!("{} {}", work.key(), work.candidate.issue.title);
                 text.to_lowercase().contains(filter.trim())
             })
-            .collect()
+            .collect();
+        work.sort_by_key(|work| work.stage);
+        work
+    }
+
+    pub fn unseen(&self) -> usize {
+        self.news.iter().filter(|news| !news.seen).count()
     }
 
     /// How many rows the right pane has.
@@ -415,8 +427,8 @@ impl App {
                 None
             }
             KeyCode::Char('e' | ' ') => {
-                self.toggle_details(issue_key);
-                None
+                self.toggle_details(issue_key.clone());
+                self.expanded.is_some().then_some(Action::Seen(issue_key))
             }
             KeyCode::Char('o') => Some(Action::Open(work.url())),
             KeyCode::Char('b') if !self.ai => {
@@ -730,6 +742,9 @@ mod tests {
         press(&mut app, "<jjjj>");
         assert_eq!(app.current(), Section::Work);
         assert_eq!(app.row_count(), 1);
+
+        assert_eq!(press(&mut app, "e"), [Action::Seen("acme/tool#5".into())]);
+        assert_eq!(press(&mut app, "e"), []);
 
         press(&mut app, "\n");
         assert!(matches!(&app.mode, Mode::Read { lines, .. } if lines[0] == "# A brief"));

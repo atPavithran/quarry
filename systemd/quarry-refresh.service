@@ -1,0 +1,8 @@
+[Unit]
+Description=Look for new issues with quarry
+
+[Service]
+Type=oneshot
+# gh may be installed in any of these.
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.cargo/bin/quarry refresh
