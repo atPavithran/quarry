@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::rank::{Candidate, Claim, Lane};
 use crate::store::{Feed, SavedNews};
-use crate::track::{Changes, Step, Work};
+use crate::track::{Changes, Stage, Step, Work};
 
 use super::text::wrap_document;
 
@@ -113,6 +113,8 @@ pub enum Action {
     Raise(String),
     /// Push new commits to the open pull request.
     Push(String),
+    /// Delete the local copy of a merged issue.
+    CleanUp(String),
     /// Open a terminal in the issue's folder.
     OpenShell(String),
     /// Ask GitHub what is new in My work.
@@ -147,6 +149,8 @@ pub struct App {
     pub work: Vec<Work>,
     /// What happened to started issues, newest first.
     pub news: Vec<SavedNews>,
+    /// The selected comment on an issue's page. 0 is the top of the page.
+    pub entry: usize,
     /// What was found in the folders of opened issues.
     pub changes: BTreeMap<String, Changes>,
     pub pins: BTreeSet<String>,
@@ -193,6 +197,7 @@ impl App {
             searches,
             work: Vec::new(),
             news: Vec::new(),
+            entry: 0,
             changes: BTreeMap::new(),
             pins: BTreeSet::new(),
             workspace: String::new(),
@@ -514,6 +519,7 @@ impl App {
         let issue_key = self.visible_work().get(self.cursor)?.key();
         match key {
             KeyCode::Enter => {
+                self.entry = 0;
                 self.mode = Mode::Page(issue_key.clone());
                 Some(Action::Inspect(issue_key))
             }
@@ -532,6 +538,19 @@ impl App {
                 self.mode = Mode::Browse;
                 None
             }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let last = self.find_work(issue_key)?.feedback.entries.len();
+                self.entry = (self.entry + 1).min(last);
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.entry = self.entry.saturating_sub(1);
+                None
+            }
+            KeyCode::Char('o') if self.entry > 0 => {
+                let entries = &self.find_work(issue_key)?.feedback.entries;
+                entries.get(self.entry - 1).map(|entry| Action::Open(entry.url.clone()))
+            }
             KeyCode::Char('r') => {
                 self.status = Some(String::from(CHECKING));
                 Some(Action::Check)
@@ -539,8 +558,9 @@ impl App {
             KeyCode::Enter => {
                 match self.find_work(issue_key)?.next_step(self.changes.get(issue_key)) {
                     Step::SetUp => self.ask_to_set_up(issue_key),
-                    Step::HandOff => Some(Action::HandOff(issue_key.to_string())),
+                    Step::HandOff | Step::Address => Some(Action::HandOff(issue_key.to_string())),
                     Step::Raise | Step::Push => self.pull_request_key(issue_key),
+                    Step::CleanUp => self.ask_to_clean_up(issue_key),
                     Step::Wait => None,
                 }
             }
@@ -589,6 +609,16 @@ impl App {
         }
     }
 
+    fn ask_to_clean_up(&mut self, issue_key: &str) -> Option<Action> {
+        let folder = self.find_work(issue_key)?.folder.display().to_string();
+        let question = format!(
+            "Delete {folder}, with ignored files such as build output or .env? \
+             The issue stays in My work."
+        );
+        self.ask_unless_busy(question, Action::CleanUp(issue_key.to_string()));
+        None
+    }
+
     fn ask_to_set_up(&mut self, issue_key: &str) -> Option<Action> {
         let candidate = &self.find_work(issue_key)?.candidate;
         let warning = match candidate.claim {
@@ -621,7 +651,11 @@ impl App {
                 None
             }
             KeyCode::Char('c' | 'v' | 't' | 'b' | 'p') if !is_set_up => {
-                self.status = Some(String::from("Press enter to set it up first"));
+                let advice = match work.stage {
+                    Stage::Saved => "Press enter to set it up first",
+                    _ => "It has no folder on this computer",
+                };
+                self.status = Some(String::from(advice));
                 None
             }
             KeyCode::Char('c') => Some(Action::HandOff(issue_key)),
@@ -997,6 +1031,29 @@ mod tests {
         app.work[0].raised(9);
         assert_eq!(press(&mut app, "\nn"), []);
         assert_eq!(press(&mut app, "\ny"), [Action::Push(key())]);
+    }
+
+    #[test]
+    fn a_comment_opens_at_its_own_link() {
+        let mut app = app();
+        let mut work = crate::track::samples::work("acme/tool", 5);
+        work.raised(9);
+        work.feedback.entries = vec![crate::track::samples::entry("ann", "Add a test", app.now)];
+        let link = work.feedback.entries[0].url.clone();
+        app.work = vec![work];
+        app.show_work("acme/tool#5");
+        press(&mut app, "\n");
+
+        assert_eq!(press(&mut app, "jjo"), [Action::Open(link)], "stays on the last comment");
+        assert_eq!(
+            press(&mut app, "ko"),
+            [Action::Open("https://github.com/acme/tool/pull/9".into())]
+        );
+        assert_eq!(press(&mut app, "\n"), [Action::HandOff("acme/tool#5".into())]);
+
+        app.work[0].stage = Stage::Merged;
+        assert_eq!(press(&mut app, "\nn"), []);
+        assert_eq!(press(&mut app, "\ny"), [Action::CleanUp("acme/tool#5".into())]);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use super::app::{App, List, Mode, Pane, Reading, Section};
 use super::text::{fit, wrap};
 use crate::rank::{Candidate, Lane};
-use crate::track::{Changes, Stage, Step, Work};
+use crate::track::{Changes, Entry, Stage, Step, Work};
 
 const LEFT_WIDTH: u16 = 26;
 
@@ -615,9 +615,24 @@ fn render_page(frame: &mut Frame, app: &App, key: &str, theme: &Theme) {
         .collect();
     lines.push(Line::default());
     lines.extend(detail_lines(page_rows(app, work, room), theme));
+    let mut selected = (0, 0);
+    if !work.feedback.entries.is_empty() {
+        lines.push(group_line("Conversation", theme, body.width));
+    }
+    for (index, entry) in work.feedback.entries.iter().enumerate() {
+        let is_selected = app.entry == index + 1;
+        let first = lines.len();
+        lines.extend(entry_lines(app, entry, is_selected, theme, body.width));
+        if is_selected {
+            selected = (first, lines.len() - 1);
+        }
+    }
+    let lines = scroll(lines, selected.0, selected.1, body.height);
     frame.render_widget(Paragraph::new(lines), body);
     let keys = if work.is_set_up() {
         "c Claude Code | t terminal | v brief | p PR | o browser | i issue | r check | esc back"
+    } else if work.stage != Stage::Saved {
+        "↑/↓ select | o browser | i issue | r check | d remove | esc back"
     } else {
         "enter set up | o browser | d remove | esc back"
     };
@@ -625,19 +640,79 @@ fn render_page(frame: &mut Frame, app: &App, key: &str, theme: &Theme) {
     frame.render_widget(block, frame.area().inner(Margin { horizontal: 2, vertical: 1 }));
 }
 
+/// One comment, review or failed check. The selected one is shown longer.
+fn entry_lines(
+    app: &App,
+    entry: &Entry,
+    is_selected: bool,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Line<'static>> {
+    const INDENT: usize = 7;
+    let most = if is_selected { 12 } else { 2 };
+    let place = entry.place.as_ref().map(|place| format!(" · {place}")).unwrap_or_default();
+    let mark = if entry.is_open { "to do · " } else { "" };
+    let when = format!("{mark}{}", short_age(app.now - entry.at).trim());
+    let room = usize::from(width).saturating_sub(when.width() + 10);
+    let ink = if entry.is_open { theme.ink } else { theme.dim };
+    let title = fit(&format!("{} {}{place}", entry.from, entry.what), room);
+    let line = spread(
+        vec![Span::styled("   › ", theme.faint), Span::styled(title, ink)],
+        vec![Span::styled(when, theme.dim), Span::raw("  ")],
+        width,
+    );
+    let mut lines = vec![if is_selected { line.style(theme.selected) } else { line }];
+
+    let room = usize::from(width).saturating_sub(INDENT + 3);
+    let mut said: Vec<String> = entry
+        .body
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with("<!--"))
+        .flat_map(|line| wrap(line, room))
+        .take(most + 1)
+        .collect();
+    if said.len() > most {
+        let advice = if is_selected { "…  press o to read the rest" } else { "…" };
+        said[most] = String::from(advice);
+    }
+    lines.extend(
+        said.into_iter()
+            .map(|text| Line::styled(format!("{:INDENT$}{}", "", fit(&text, room)), theme.dim)),
+    );
+    lines
+}
+
 fn page_rows(app: &App, work: &Work, room: usize) -> Vec<(&'static str, Vec<String>)> {
     let next = match work.next_step(app.changes.get(&work.key())) {
         Step::SetUp => "Press enter to fork and clone the project.",
         Step::HandOff => "Press enter to hand it to Claude Code, or t to work in a terminal.",
         Step::Raise => "Press enter to check and open the pull request.",
+        Step::Address => "Press enter to hand the open feedback to Claude Code.",
+        Step::CleanUp => "Merged! Press enter to delete the local copy.",
         Step::Push => "Press enter to push your new commits to the pull request.",
         Step::Wait if work.stage == Stage::Merged => "Merged. Nothing left to do.",
+        // Without a folder there is nothing to hand to Claude Code.
+        Step::Wait if work.feedback.needs_work() => {
+            "There is feedback to handle. Press o to open it in the browser."
+        }
         Step::Wait => "Waiting for the maintainers.",
     };
     let mut rows = vec![("Next", wrap(next, room))];
     if work.is_set_up() {
         let changes = app.changes.get(&work.key());
         rows.push(("Changes", changes.map_or_else(|| vec!["looking".into()], change_lines)));
+    }
+    if let Some(number) = work.pull_request {
+        let failed = work.feedback.entries.iter().filter(|e| e.is_open && e.what == "failed");
+        let mut about = vec![format!("#{number}")];
+        match failed.count() {
+            0 => {}
+            count => about.push(format!("{} failed", plural(count, "check"))),
+        }
+        if work.feedback.has_conflicts {
+            about.push(String::from("conflicts with the main branch"));
+        }
+        rows.push(("PR", vec![about.join(" · ")]));
     }
     rows.push(("News", news_lines(app, &work.key(), room)));
     if work.is_set_up() {
@@ -909,6 +984,30 @@ mod tests {
         };
         app.changes.insert("acme/tool#5".into(), changes);
         insta::assert_snapshot!(draw(&app, 100, 24));
+    }
+
+    #[test]
+    fn the_page_of_a_pull_request() {
+        let mut app = app();
+        let mut work = crate::track::samples::work("acme/tool", 5);
+        work.raised(9);
+        let mut check = crate::track::samples::entry("lint", "", app.now);
+        check.what = "failed".into();
+        let mut old = crate::track::samples::entry("ann", "Thanks for the fix!", app.now);
+        old.is_open = false;
+        let review = crate::track::samples::entry("ann", &"Please add a test. ".repeat(9), app.now);
+        work.feedback.entries = vec![check, review, old];
+        app.work = vec![work];
+        app.show_work("acme/tool#5");
+        press(&mut app, "\njj");
+        insta::assert_snapshot!(draw(&app, 100, 28));
+        app.work[0].branch.clear();
+        let without_folder = draw(&app, 100, 28);
+        assert!(without_folder.contains("There is feedback to handle"));
+        assert!(!without_folder.contains("set up"));
+        for (width, height) in [(60, 12), (61, 13), (200, 60)] {
+            draw(&app, width, height);
+        }
     }
 
     #[test]

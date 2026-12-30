@@ -33,6 +33,7 @@ pub fn check(store: &Store) -> Result<Vec<News>> {
         store.update_work(&item.key(), |work| {
             work.stage = stage;
             work.pull_request = pull_request;
+            work.feedback = track::feedback(&snapshot, &me);
         })?;
         fresh.extend(store.add_news(track::news(item, &snapshot, &me), Utc::now())?);
     }

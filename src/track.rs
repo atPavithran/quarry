@@ -19,6 +19,8 @@ pub struct Work {
     pub stage: Stage,
     pub pull_request: Option<u32>,
     pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub feedback: Feedback,
     /// What to know before starting, as Markdown.
     pub brief: String,
 }
@@ -54,6 +56,7 @@ impl Work {
             stage: Stage::Saved,
             pull_request: None,
             started_at: now,
+            feedback: Feedback::default(),
             brief: String::new(),
         }
     }
@@ -79,6 +82,8 @@ impl Work {
             Stage::Started if is_committed => Step::Raise,
             Stage::Started => Step::HandOff,
             Stage::InReview if changes.is_some_and(|c| c.unpushed > 0) => Step::Push,
+            Stage::InReview if self.is_set_up() && self.feedback.needs_work() => Step::Address,
+            Stage::Merged if self.is_set_up() => Step::CleanUp,
             Stage::InReview | Stage::Merged => Step::Wait,
         }
     }
@@ -110,11 +115,92 @@ pub struct Changes {
 pub enum Step {
     SetUp,
     HandOff,
+    /// Hand what reviewers said, or failed checks, to Claude Code.
+    Address,
     /// Open a pull request.
     Raise,
     /// Add new commits to the open pull request.
     Push,
+    /// Delete the local copy of a merged issue.
+    CleanUp,
     Wait,
+}
+
+/// Everything said and found about an issue and its pull request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Feedback {
+    /// Newest first.
+    pub entries: Vec<Entry>,
+    /// The project changed the same lines in the meantime.
+    pub has_conflicts: bool,
+}
+
+/// One comment, review or failed check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Who said it, or the name of the check.
+    pub from: String,
+    /// Such as "asked for changes".
+    pub what: String,
+    /// Where in the code, such as `src/lib.rs:12`.
+    pub place: Option<String>,
+    pub body: String,
+    pub url: String,
+    pub at: DateTime<Utc>,
+    /// You have not pushed or resolved anything since.
+    pub is_open: bool,
+}
+
+impl Feedback {
+    pub fn needs_work(&self) -> bool {
+        self.has_conflicts || self.entries.iter().any(|entry| entry.is_open)
+    }
+}
+
+/// Collects the feedback in a snapshot.
+pub fn feedback(snapshot: &Snapshot, me: &str) -> Feedback {
+    let entry = |remark: &Remark, what: &str, can_be_open: bool| Entry {
+        from: if remark.author == me { String::from("you") } else { remark.author.clone() },
+        what: what.into(),
+        place: remark.place.clone(),
+        body: remark.body.clone(),
+        url: remark.url.clone(),
+        at: remark.at,
+        is_open: can_be_open && remark.author != me && !remark.is_bot && !remark.is_resolved,
+    };
+    let mut entries: Vec<Entry> = snapshot
+        .issue_comments
+        .iter()
+        .map(|remark| entry(remark, "commented on the issue", false))
+        .collect();
+    let mut has_conflicts = false;
+    if let Some(pull) = &snapshot.pull {
+        let is_active = pull.state == PullState::Open;
+        let is_new = |remark: &Remark| is_active && remark.at > pull.pushed_at;
+        has_conflicts = is_active && pull.has_conflicts;
+        entries.extend(pull.comments.iter().map(|r| entry(r, "commented", is_new(r))));
+        entries.extend(pull.threads.iter().map(|r| entry(r, "commented on the code", is_new(r))));
+        for (remark, verdict) in &pull.reviews {
+            let is_plain = *verdict == Verdict::Commented;
+            // Comments on the code always come with an empty review.
+            if is_plain && remark.body.trim().is_empty() {
+                continue;
+            }
+            let can_be_open = is_new(remark) && *verdict != Verdict::Approved;
+            entries.push(entry(remark, verdict.text(), can_be_open));
+        }
+        entries.extend(pull.failed_checks.iter().map(|(name, url)| Entry {
+            from: name.clone(),
+            what: String::from("failed"),
+            place: None,
+            body: String::new(),
+            url: url.clone(),
+            at: pull.pushed_at,
+            is_open: is_active,
+        }));
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+    Feedback { entries, has_conflicts }
 }
 
 /// What GitHub says about a started issue right now.
@@ -134,9 +220,15 @@ pub struct Pull {
     pub state: PullState,
     /// The commit the checks ran on.
     pub commit: String,
-    pub checks_failed: bool,
+    /// When you last committed to it.
+    pub pushed_at: DateTime<Utc>,
+    /// Names and links.
+    pub failed_checks: Vec<(String, String)>,
+    pub has_conflicts: bool,
     pub comments: Vec<Remark>,
     pub reviews: Vec<(Remark, Verdict)>,
+    /// Comments on lines of code.
+    pub threads: Vec<Remark>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +245,16 @@ pub enum Verdict {
     Commented,
 }
 
+impl Verdict {
+    fn text(self) -> &'static str {
+        match self {
+            Verdict::Approved => "approved it",
+            Verdict::ChangesRequested => "asked for changes",
+            Verdict::Commented => "reviewed it",
+        }
+    }
+}
+
 /// A comment or review.
 #[derive(Debug, Clone)]
 pub struct Remark {
@@ -161,6 +263,10 @@ pub struct Remark {
     pub is_bot: bool,
     pub is_maintainer: bool,
     pub at: DateTime<Utc>,
+    pub body: String,
+    pub url: String,
+    pub place: Option<String>,
+    pub is_resolved: bool,
 }
 
 /// Something that happened to a started issue.
@@ -227,7 +333,7 @@ pub fn news(work: &Work, snapshot: &Snapshot, me: &str) -> Vec<News> {
         PullState::Closed => {
             tell(format!("closed {number}"), "your pull request was closed without merging".into());
         }
-        PullState::Open if pull.checks_failed => {
+        PullState::Open if !pull.failed_checks.is_empty() => {
             tell(format!("checks {}", pull.commit), "checks failed on your pull request".into());
         }
         PullState::Open => {}
@@ -238,6 +344,19 @@ pub fn news(work: &Work, snapshot: &Snapshot, me: &str) -> Vec<News> {
 #[cfg(test)]
 pub mod samples {
     use super::*;
+
+    pub fn entry(from: &str, body: &str, at: DateTime<Utc>) -> Entry {
+        Entry {
+            from: from.into(),
+            what: "asked for changes".into(),
+            place: None,
+            body: body.into(),
+            url: "https://github.com/acme/tool/pull/9#review-1".into(),
+            at,
+            is_open: true,
+        }
+    }
+
     use crate::issues::samples::{issue, now, project};
 
     pub fn work(repo: &str, number: u32) -> Work {
@@ -248,6 +367,7 @@ pub mod samples {
             stage: Stage::Started,
             pull_request: None,
             started_at: now(),
+            feedback: Feedback::default(),
             brief: "# A brief\n\nRead CONTRIBUTING.md first.".into(),
         }
     }
@@ -266,6 +386,10 @@ mod tests {
             is_bot: false,
             is_maintainer: true,
             at: samples::work("a/b", 1).started_at + Duration::hours(hours_after_start),
+            body: "Please add a test.".into(),
+            url: "https://github.com/a/b/pull/9#c1".into(),
+            place: None,
+            is_resolved: false,
         }
     }
 
@@ -274,9 +398,12 @@ mod tests {
             number: 9,
             state,
             commit: "abc".into(),
-            checks_failed: false,
+            pushed_at: samples::work("a/b", 1).started_at,
+            failed_checks: vec![],
+            has_conflicts: false,
             comments: vec![],
             reviews: vec![],
+            threads: vec![],
         }
     }
 
@@ -312,7 +439,7 @@ mod tests {
         assert_eq!(progress(&work, &snapshot), (Stage::Started, None));
 
         let mut open = pull(PullState::Open);
-        open.checks_failed = true;
+        open.failed_checks = vec![("lint".into(), "https://ci.example/1".into())];
         open.reviews = vec![(remark("ann", 2), Verdict::ChangesRequested)];
         snapshot.pull = Some(open);
         assert_eq!(progress(&work, &snapshot), (Stage::InReview, Some(9)));
@@ -349,6 +476,39 @@ mod tests {
         assert_eq!(work.next_step(Some(&changes)), Step::Push);
         changes.unpushed = 0;
         assert_eq!(work.next_step(Some(&changes)), Step::Wait);
+        work.feedback.has_conflicts = true;
+        assert_eq!(work.next_step(Some(&changes)), Step::Address);
+        work.stage = Stage::Merged;
+        assert_eq!(work.next_step(Some(&changes)), Step::CleanUp);
+    }
+
+    #[test]
+    fn feedback_is_open_until_you_push_or_resolve_it() {
+        let at = |hours| remark("ann", hours);
+        let mut pull = pull(PullState::Open);
+        pull.pushed_at = at(5).at;
+        pull.comments = vec![at(4), at(6), remark("me", 7)];
+        pull.threads = vec![Remark { is_resolved: true, ..at(8) }];
+        pull.reviews = vec![
+            (Remark { body: String::new(), ..at(8) }, Verdict::Commented),
+            (at(9), Verdict::Approved),
+        ];
+        let mut snapshot = Snapshot { pull: Some(pull), ..Snapshot::default() };
+
+        let found = feedback(&snapshot, "me");
+        let from: Vec<_> = found.entries.iter().map(|e| (e.from.as_str(), e.is_open)).collect();
+        assert_eq!(
+            from,
+            [("ann", false), ("ann", false), ("you", false), ("ann", true), ("ann", false)]
+        );
+        assert!(found.needs_work());
+
+        let pull = snapshot.pull.as_mut().unwrap();
+        pull.comments.clear();
+        pull.failed_checks = vec![("lint".into(), String::new())];
+        assert!(feedback(&snapshot, "me").needs_work());
+        snapshot.pull.as_mut().unwrap().state = PullState::Merged;
+        assert!(!feedback(&snapshot, "me").needs_work());
     }
 
     #[test]
@@ -363,7 +523,11 @@ mod tests {
     #[test]
     fn new_commits_can_fail_again() {
         let failed = |commit: &str| {
-            let pull = Pull { commit: commit.into(), checks_failed: true, ..pull(PullState::Open) };
+            let pull = Pull {
+                commit: commit.into(),
+                failed_checks: vec![("lint".into(), String::new())],
+                ..pull(PullState::Open)
+            };
             let snapshot = Snapshot { pull: Some(pull), ..Snapshot::default() };
             news(&samples::work("a/b", 1), &snapshot, "me").remove(0).id
         };
