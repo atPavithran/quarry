@@ -17,12 +17,13 @@ mod workspace;
 
 use std::io::IsTerminal;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 use config::Config;
-use rank::Candidate;
+use issues::parse_link;
+use rank::{Candidate, Claim};
 use search::Search;
 use store::{FOR_YOU, Mark, Store};
 
@@ -62,7 +63,12 @@ enum Task {
     Check,
     /// Fork a project, clone it and make a branch for one issue
     Start {
-        /// Such as acme/tool#42
+        /// A link to the issue, or acme/tool#42
+        issue: String,
+    },
+    /// Keep an issue in My work, without setting anything up
+    Add {
+        /// A link to the issue, or acme/tool#42
         issue: String,
     },
     /// Show a blocked project again
@@ -96,6 +102,7 @@ fn main() -> Result<()> {
         Task::Find { words } => find(&words.join(" ")),
         Task::Check => check(),
         Task::Start { issue } => start(&issue),
+        Task::Add { issue } => add(&issue),
         Task::Unblock { name } => Store::open(&config::data_folder()?)?.unmark(&name, Mark::Block),
         Task::Repo { name } => list_project(&name),
     }
@@ -124,19 +131,28 @@ fn check() -> Result<()> {
 }
 
 fn start(key: &str) -> Result<()> {
-    let (repo, number) = key
-        .split_once('#')
-        .and_then(|(repo, number)| Some((repo, number.parse().ok()?)))
-        .with_context(|| format!("{key:?} should look like owner/name#42"))?;
+    let (repo, number) = parse_link(key)?;
     let store = Store::open(&config::data_folder()?)?;
-    let project = github::project(repo)?;
-    let candidate = Candidate::new(github::issue(&project.name, number)?, project, Utc::now())
-        .with_context(|| format!("{key} is taken, or is not something to code"))?;
-
-    let mut work = workspace::start(&candidate, &Config::load()?.workspace()?)?;
-    work.brief = workspace::basic_brief(&work);
+    let work = workspace::find(&repo, number)?;
+    let known = store.work()?.into_iter().find(|known| known.key() == work.key());
+    if known.is_none() && work.candidate.claim == Claim::Taken {
+        bail!("{} is taken; to work on it anyway, add it first: quarry add {key}", work.key());
+    }
+    let work = workspace::set_up(known.unwrap_or(work), &Config::load()?.workspace()?)?;
     store.save_work(&work)?;
     println!("{}", work.brief);
+    Ok(())
+}
+
+fn add(link: &str) -> Result<()> {
+    let (repo, number) = parse_link(link)?;
+    let store = Store::open(&config::data_folder()?)?;
+    let work = workspace::find(&repo, number)?;
+    if store.add_work(&work)? {
+        println!("Added {}: {}", work.key(), work.candidate.issue.title);
+    } else {
+        println!("{} is already in My work.", work.key());
+    }
     Ok(())
 }
 

@@ -8,6 +8,9 @@
         },
         "timelineItems": {
           "nodes": []
+        },
+        "closedByPullRequestsReferences": {
+          "nodes": []
         }
       },
       "pullRequests": {

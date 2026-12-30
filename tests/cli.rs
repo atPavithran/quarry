@@ -189,6 +189,20 @@ fn news_about_a_started_issue_is_told_once() {
 }
 
 #[test]
+fn an_issue_can_be_added_by_its_link_and_started_later() {
+    let sandbox = with_git_projects(Sandbox::new("add").with_program("gh", &fake_github()));
+    let link = "https://github.com/acme/tool/issues/1#issuecomment-9";
+
+    assert!(stdout(&sandbox.run(&["add", link])).contains("Added acme/tool#1"));
+    assert!(!sandbox.0.join("oss").exists(), "nothing is set up yet");
+    assert!(stdout(&sandbox.run(&["add", link])).contains("already"));
+
+    let started = sandbox.run(&["start", link]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(sandbox.0.join("oss/acme__tool").exists());
+}
+
+#[test]
 fn a_folder_that_is_something_else_is_left_alone() {
     let sandbox = with_git_projects(Sandbox::new("occupied").with_program("gh", &fake_github()));
     let folder = sandbox.0.join("oss/acme__tool");

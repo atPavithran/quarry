@@ -224,6 +224,15 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Adds an issue, unless it is already there. Returns whether it was new.
+    pub fn add_work(&self, work: &Work) -> Result<bool> {
+        let data = serde_json::to_string(work)?;
+        let added = self
+            .database
+            .execute("INSERT OR IGNORE INTO work VALUES (?1, ?2)", [work.key(), data])?;
+        Ok(added > 0)
+    }
+
     /// Adds an issue you started, or updates it.
     pub fn save_work(&self, work: &Work) -> Result<()> {
         self.database.execute(
@@ -413,6 +422,16 @@ mod tests {
         assert!(!store.news().unwrap()[0].seen);
         store.mark_seen("a/b#1").unwrap();
         assert!(store.news().unwrap()[0].seen);
+    }
+
+    #[test]
+    fn adding_never_replaces_started_work() {
+        let store = Store::in_memory();
+        let started = crate::track::samples::work("a/b", 1);
+        store.save_work(&started).unwrap();
+        let saved = Work::saved(started.candidate.clone(), now());
+        assert!(!store.add_work(&saved).unwrap());
+        assert_eq!(store.work().unwrap(), [started]);
     }
 
     #[test]

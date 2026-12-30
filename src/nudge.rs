@@ -1,4 +1,4 @@
-//! Checks on started issues and tells you what changed.
+//! Checks on the issues in My work and tells you what changed.
 
 use std::process::Command;
 
@@ -10,7 +10,7 @@ use crate::process;
 use crate::store::Store;
 use crate::track::{self, News, Stage};
 
-/// Looks at every unfinished issue and returns what you were not told yet.
+/// Looks at every issue that is not merged and returns what you were not told yet.
 /// One that cannot be read is skipped, unless none can.
 pub fn check(store: &Store) -> Result<Vec<News>> {
     let work: Vec<_> =
@@ -29,7 +29,7 @@ pub fn check(store: &Store) -> Result<Vec<News>> {
                 continue;
             }
         };
-        let (stage, pull_request) = track::progress(&snapshot);
+        let (stage, pull_request) = track::progress(item, &snapshot);
         store.update_work(&item.key(), |work| {
             work.stage = stage;
             work.pull_request = pull_request;

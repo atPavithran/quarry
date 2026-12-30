@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::rank::{Candidate, Lane};
+use crate::rank::{Candidate, Claim, Lane};
 use crate::store::{Feed, SavedNews};
 use crate::track::Work;
 
@@ -40,6 +40,8 @@ pub enum Mode {
     Filter,
     /// Typing a new GitHub search.
     Find(String),
+    /// Typing or pasting a link to an issue.
+    Add(String),
     /// Waiting for a yes or no before doing something that is hard to undo.
     Confirm {
         question: String,
@@ -76,6 +78,10 @@ pub enum Action {
     Block(String),
     /// Fork, clone and branch for the issue with this key.
     Start(String),
+    /// Keep the issue behind this link in My work.
+    Add(String),
+    /// Fork, clone and branch for an issue in My work.
+    SetUp(String),
     /// Have Claude write the full brief.
     WriteBrief(String),
     /// The news about this issue has been read.
@@ -291,6 +297,16 @@ impl App {
         is_new
     }
 
+    /// Opens My work with the cursor on one issue.
+    pub fn show_work(&mut self, issue_key: &str) {
+        if let Some(position) = self.sections().iter().position(|s| *s == Section::Work) {
+            self.go_to(position);
+        }
+        self.focus = Pane::Issues;
+        self.cursor =
+            self.visible_work().iter().position(|work| work.key() == issue_key).unwrap_or(0);
+    }
+
     fn go_to(&mut self, section: usize) {
         self.section = section.min(self.sections().len() - 1);
         self.cursor = 0;
@@ -323,7 +339,15 @@ impl App {
                 self.filter_key(key.code);
                 None
             }
-            Mode::Find(text) => self.find_key(key.code, text),
+            Mode::Find(text) => {
+                let text = self.typed(key.code, text, Mode::Find)?;
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+                (!words.is_empty()).then_some(Action::Find(words))
+            }
+            Mode::Add(text) => {
+                let text = self.typed(key.code, text, Mode::Add)?;
+                (!text.trim().is_empty()).then_some(Action::Add(text))
+            }
             Mode::Confirm { action, .. } => {
                 self.mode = Mode::Browse;
                 matches!(key.code, KeyCode::Char('y' | 'Y')).then_some(action)
@@ -379,6 +403,7 @@ impl App {
                 self.focus = Pane::Issues;
             }
             KeyCode::Char('f') => self.mode = Mode::Find(String::new()),
+            KeyCode::Char('n') => self.mode = Mode::Add(String::new()),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('r') => return self.refresh(),
             KeyCode::Char('a') => {
@@ -421,6 +446,23 @@ impl App {
         let work = *self.visible_work().get(self.cursor)?;
         let issue_key = work.key();
         match key {
+            KeyCode::Enter if !work.is_set_up() => {
+                let repo = &work.candidate.issue.repo;
+                let warning = match work.candidate.claim {
+                    Claim::Taken => " Someone seems to be working on it already.",
+                    _ => "",
+                };
+                let question = format!(
+                    "Fork {repo} and set up #{} in {}?{warning}",
+                    work.candidate.issue.number, self.workspace
+                );
+                self.ask_unless_busy(question, Action::SetUp(issue_key));
+                None
+            }
+            KeyCode::Char('b') if !work.is_set_up() => {
+                self.status = Some(String::from("Press enter to set it up first"));
+                None
+            }
             KeyCode::Enter => {
                 let lines = wrap_document(&work.brief, self.width.saturating_sub(12).into());
                 self.mode = Mode::Read { title: issue_key, lines, scroll: 0 };
@@ -437,8 +479,9 @@ impl App {
             }
             KeyCode::Char('b') => Some(Action::WriteBrief(issue_key)),
             KeyCode::Char('d') => {
+                let folder = if work.is_set_up() { " Its folder stays." } else { "" };
                 self.mode = Mode::Confirm {
-                    question: format!("Stop tracking {issue_key}? Its folder stays."),
+                    question: format!("Remove {issue_key} from My work?{folder}"),
                     action: Action::Drop(issue_key),
                 };
                 None
@@ -454,15 +497,9 @@ impl App {
         let repo = selected.issue.repo.clone();
         let number = selected.issue.number;
         match key {
-            KeyCode::Enter if self.busy.is_some() => {
-                self.status = Some(String::from("Still busy with the last one"));
-                None
-            }
             KeyCode::Enter => {
-                self.mode = Mode::Confirm {
-                    question: format!("Fork {repo} and set up #{number} in {}?", self.workspace),
-                    action: Action::Start(issue_key),
-                };
+                let question = format!("Fork {repo} and set up #{number} in {}?", self.workspace);
+                self.ask_unless_busy(question, Action::Start(issue_key));
                 None
             }
             KeyCode::Char('e' | ' ') => {
@@ -491,6 +528,14 @@ impl App {
                 Some(Action::Block(repo))
             }
             _ => None,
+        }
+    }
+
+    fn ask_unless_busy(&mut self, question: String, action: Action) {
+        if self.busy.is_some() {
+            self.status = Some(String::from("Still busy with the last one"));
+        } else {
+            self.mode = Mode::Confirm { question, action };
         }
     }
 
@@ -552,7 +597,13 @@ impl App {
         self.clamp_cursor();
     }
 
-    fn find_key(&mut self, key: KeyCode, mut text: String) -> Option<Action> {
+    /// Edits a line of text. Returns it once enter is pressed.
+    fn typed(
+        &mut self,
+        key: KeyCode,
+        mut text: String,
+        mode: fn(String) -> Mode,
+    ) -> Option<String> {
         match key {
             KeyCode::Esc => {
                 self.mode = Mode::Browse;
@@ -560,8 +611,7 @@ impl App {
             }
             KeyCode::Enter => {
                 self.mode = Mode::Browse;
-                let words = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-                return (!words.is_empty()).then_some(Action::Find(words));
+                return Some(text);
             }
             KeyCode::Backspace => {
                 text.pop();
@@ -569,7 +619,7 @@ impl App {
             KeyCode::Char(typed) => text.push(typed),
             _ => {}
         }
-        self.mode = Mode::Find(text);
+        self.mode = mode(text);
         None
     }
 }
@@ -754,6 +804,21 @@ mod tests {
         app.ai = true;
         assert_eq!(press(&mut app, "b"), [Action::WriteBrief("acme/tool#5".into())]);
         assert_eq!(press(&mut app, "dy"), [Action::Drop("acme/tool#5".into())]);
+    }
+
+    #[test]
+    fn a_link_can_be_added_from_any_list() {
+        let mut app = app();
+        assert_eq!(press(&mut app, "n\n"), []);
+        assert_eq!(press(&mut app, "nacme/tool#5\n"), [Action::Add("acme/tool#5".into())]);
+
+        let mut saved = crate::track::samples::work("acme/tool", 5);
+        saved = Work::saved(saved.candidate, app.now);
+        app.work = vec![crate::track::samples::work("acme/tool", 4), saved];
+        app.show_work("acme/tool#5");
+        assert_eq!(app.cursor, 0, "issues that are not started come first");
+        assert_eq!(press(&mut app, "b"), [], "there is no code to read yet");
+        assert_eq!(press(&mut app, "\ny"), [Action::SetUp("acme/tool#5".into())]);
     }
 
     #[test]

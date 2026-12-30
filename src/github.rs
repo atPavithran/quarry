@@ -58,10 +58,13 @@ fragment Details on Issue {
 }";
 
 const SNAPSHOT_QUERY: &str = "
-query($owner: String!, $name: String!, $number: Int!, $branch: String!) {
+query($owner: String!, $name: String!, $number: Int!, $branch: String!, $hasBranch: Boolean!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
       state
+      closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
+        nodes { repository { nameWithOwner } ...Pull }
+      }
       comments(last: 20) { nodes { ...Remark } }
       timelineItems(last: 30, itemTypes: [CROSS_REFERENCED_EVENT]) {
         nodes {
@@ -73,18 +76,18 @@ query($owner: String!, $name: String!, $number: Int!, $branch: String!) {
         }
       }
     }
-    pullRequests(headRefName: $branch, first: 10, orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes {
-        number state headRefOid
-        author { __typename login }
-        comments(last: 20) { nodes { ...Remark } }
-        reviews(last: 10) {
-          nodes { id state submittedAt authorAssociation author { __typename login } }
-        }
-        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-      }
-    }
+    pullRequests(headRefName: $branch, first: 10, orderBy: {field: CREATED_AT, direction: DESC})
+      @include(if: $hasBranch) { nodes { ...Pull } }
   }
+}
+fragment Pull on PullRequest {
+  number state headRefOid
+  author { __typename login }
+  comments(last: 20) { nodes { ...Remark } }
+  reviews(last: 10) {
+    nodes { id state submittedAt authorAssociation author { __typename login } }
+  }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 }
 fragment Remark on IssueComment {
   id createdAt authorAssociation author { __typename login }
@@ -144,6 +147,7 @@ pub fn snapshot(work: &Work, me: &str) -> Result<Snapshot> {
     let mut variables = repo_variables(&issue.repo)?;
     variables["number"] = json!(issue.number);
     variables["branch"] = json!(work.branch);
+    variables["hasBranch"] = json!(work.is_set_up());
     let data: RepositoryData<RawSnapshot> = graphql(SNAPSHOT_QUERY, variables)?;
     let raw = data.repository.with_context(|| format!("{} was not found", issue.repo))?;
     Ok(raw.into_snapshot(&issue.repo, me))
@@ -378,7 +382,8 @@ struct RawRepositoryName {
 #[serde(rename_all = "camelCase")]
 struct RawSnapshot {
     issue: Option<RawWatchedIssue>,
-    pull_requests: List<RawWatchedPull>,
+    /// Missing when the issue has no branch yet.
+    pull_requests: Option<List<RawWatchedPull>>,
 }
 
 #[derive(Deserialize)]
@@ -387,6 +392,7 @@ struct RawWatchedIssue {
     state: String,
     comments: List<RawRemark>,
     timeline_items: List<RawMention>,
+    closed_by_pull_requests_references: List<RawWatchedPull>,
 }
 
 #[derive(Deserialize)]
@@ -406,6 +412,8 @@ struct RawMentioningPull {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawWatchedPull {
+    /// Asked for only where another project's pull request could show up.
+    repository: Option<RawRepositoryName>,
     number: u32,
     state: String,
     head_ref_oid: String,
@@ -449,12 +457,22 @@ struct RawChecks {
 impl RawSnapshot {
     fn into_snapshot(self, repo: &str, me: &str) -> Snapshot {
         let is_me = |author: &Option<RawAuthor>| author.as_ref().is_some_and(|a| a.login == me);
-        let (issue_is_open, issue_comments, mentions) = match self.issue {
-            Some(issue) => {
-                (issue.state == "OPEN", issue.comments.nodes, issue.timeline_items.nodes)
-            }
-            None => (false, Vec::new(), Vec::new()),
+        let (issue_is_open, issue_comments, mentions, linked) = match self.issue {
+            Some(issue) => (
+                issue.state == "OPEN",
+                issue.comments.nodes,
+                issue.timeline_items.nodes,
+                issue.closed_by_pull_requests_references.nodes,
+            ),
+            None => (false, Vec::new(), Vec::new(), Vec::new()),
         };
+        // The branch finds a pull request that forgot to mention the issue;
+        // the link finds one that was made outside quarry.
+        let from_branch = self.pull_requests.map(|pulls| pulls.nodes).unwrap_or_default();
+        let linked = linked
+            .into_iter()
+            .rev()
+            .filter(|pull| pull.repository.as_ref().is_some_and(|r| r.name_with_owner == repo));
         let rivals = mentions
             .into_iter()
             .filter_map(|mention| mention.source)
@@ -470,10 +488,9 @@ impl RawSnapshot {
             issue_is_open,
             issue_comments: issue_comments.into_iter().map(RawRemark::into_remark).collect(),
             // Others may use the same branch name in their own forks.
-            pull: self
-                .pull_requests
-                .nodes
+            pull: from_branch
                 .into_iter()
+                .chain(linked)
                 .find(|pull| is_me(&pull.author))
                 .map(RawWatchedPull::into_pull),
             rivals,
@@ -739,6 +756,7 @@ mod tests {
             "issue": {
                 "state": "OPEN", "comments": { "nodes": [] },
                 "timelineItems": { "nodes": [mention(8, "me"), mention(9, "bob"), { "source": {} }] },
+                "closedByPullRequestsReferences": { "nodes": [] },
             },
             "pullRequests": { "nodes": [pull(7, "stranger"), pull(8, "me")] },
         }))
@@ -749,6 +767,27 @@ mod tests {
         assert_eq!(snapshot.rivals, [(9, "bob".to_string())]);
         let pull = snapshot.pull.unwrap();
         assert_eq!((pull.number, pull.checks_failed, pull.reviews.len()), (8, true, 1));
+    }
+
+    #[test]
+    fn a_pull_request_made_elsewhere_is_found_by_its_link() {
+        let author = json!({ "__typename": "User", "login": "me" });
+        let pull = |number: u32, repo: &str| {
+            json!({
+                "repository": { "nameWithOwner": repo },
+                "number": number, "state": "OPEN", "headRefOid": "abc", "author": author,
+                "comments": { "nodes": [] }, "reviews": { "nodes": [] }, "commits": { "nodes": [] },
+            })
+        };
+        let raw: RawSnapshot = serde_json::from_value(json!({
+            "issue": {
+                "state": "OPEN", "comments": { "nodes": [] }, "timelineItems": { "nodes": [] },
+                "closedByPullRequestsReferences": { "nodes": [pull(4, "a/b"), pull(5, "me/b")] },
+            },
+        }))
+        .unwrap();
+
+        assert_eq!(raw.into_snapshot("a/b", "me").pull.unwrap().number, 4);
     }
 
     #[test]

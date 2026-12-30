@@ -84,12 +84,16 @@ impl Claim {
 impl Candidate {
     /// `None` when the issue is taken, or is not something to write code for.
     pub fn new(issue: Issue, project: Project, now: DateTime<Utc>) -> Option<Self> {
+        let candidate = Self::chosen(issue, project, now);
+        let is_wanted = candidate.claim != Claim::Taken && is_actionable(&candidate.issue);
+        is_wanted.then_some(candidate)
+    }
+
+    /// An issue you picked yourself, so nothing rules it out.
+    pub fn chosen(issue: Issue, project: Project, now: DateTime<Utc>) -> Self {
         let claim = claim(&issue, now);
-        if claim == Claim::Taken || !is_actionable(&issue) {
-            return None;
-        }
         let size = guess_size(&issue);
-        Some(Self {
+        Self {
             claim,
             size,
             lane: lane(size, &project),
@@ -97,7 +101,7 @@ impl Candidate {
             issue,
             project,
             review: None,
-        })
+        }
     }
 
     /// Replaces our guesses with what Claude found.
