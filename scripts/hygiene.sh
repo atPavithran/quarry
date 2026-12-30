@@ -28,7 +28,7 @@ reject "delete commented-out code; git remembers it" \
 # can be tested with plain values.
 reject "search and ranking logic must stay free of I/O" \
   'std::(fs|env|process|net|thread|io)\b|SystemTime|Instant::now|\b(tokio|rusqlite|ratatui)::' \
-  src/issues.rs src/search.rs
+  src/issues.rs src/rank.rs src/search.rs
 
 reject "tests must not touch your real home or data folder" \
   'var(_os)?\("(HOME|XDG_[A-Z_]+)"\)|home_dir\(' tests

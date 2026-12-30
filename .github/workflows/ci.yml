@@ -55,7 +55,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - name: Smoke-test the release binary
-        run: target/release/quarry
+        run: target/release/quarry --version
 
   commits:
     name: Conventional commits
